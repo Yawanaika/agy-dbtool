@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="dbGrad" x1="20" y1="16" x2="108" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="76" y1="68" x2="112" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <!-- Background rounded badge with ~10% outer margin -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#dbGrad)"/>
+  <!-- Database cylinder stack -->
+  <ellipse cx="60" cy="40" rx="28" ry="10" fill="#FFFFFF" fill-opacity="0.95"/>
+  <path d="M32 40v18c0 5.5 12.5 10 28 10s28-4.5 28-10V40" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M32 58v18c0 5.5 12.5 10 28 10 4.5 0 8.8-.4 12.6-1.1" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M32 76v12c0 5.5 12.5 10 28 10 3.2 0 6.3-.2 9.2-.6" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round"/>
+  <!-- Security shield overlay -->
+  <path d="M92 66l17 6.5v13.5c0 11.2-7.4 20.8-17 24-9.6-3.2-17-12.8-17-24V72.5L92 66z" fill="url(#shieldGrad)" stroke="#FFFFFF" stroke-width="3.5" stroke-linejoin="round"/>
+  <path d="M84.5 87.5l5 5 10.5-11" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

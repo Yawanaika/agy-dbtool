@@ -1,0 +1,12 @@
+{
+  "name": "agy-dbtool",
+  "displayName": "AGY DB Tool",
+  "version": "1.0.0",
+  "description": "Multi-database assistant & interactive console for Antigravity (MySQL, PostgreSQL, SQLite, Redis, MongoDB) with project-scoped ro/rw grants, danger confirmation, audit logs, data browser, SQL console, and cross-DB data transfer.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the DB Tool console to configure connections and browse tables",
+    "List authorized databases and inspect the schema of my main tables",
+    "Query the latest 20 records from a table and summarize anomalies"
+  ]
+}
