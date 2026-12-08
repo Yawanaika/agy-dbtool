@@ -71,6 +71,8 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
   const [cryptoModal, setCryptoModal] = useState<'export' | 'import' | null>(null);
   const [passphrase, setPassphrase] = useState('');
   const [cryptoText, setCryptoText] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<ConnectionMeta | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const openCreate = () => {
     setDraftTest({ state: 'idle' });
@@ -183,15 +185,27 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
     await Promise.all(connections.map((c) => handleTestOne(c.id)));
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm(t(locale, 'confirmDeleteConn'))) return;
-    const res = await bridge.callTool('app_connections', { op: 'remove', id });
-    if (!res.ok) {
-      onToast(res.error ?? 'Delete failed');
-      return;
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || deleting) return;
+    const id = deleteTarget.id;
+    setDeleting(true);
+    try {
+      const res = await bridge.callTool('app_connections', { op: 'remove', id });
+      if (!res.ok) {
+        onToast(res.error ?? 'Delete failed');
+        return;
+      }
+      setTestMap((m) => {
+        const next = { ...m };
+        delete next[id];
+        return next;
+      });
+      setDeleteTarget(null);
+      onChanged();
+      onToast(locale === 'zh' ? `已删除连接 ${id}` : `Deleted ${id}`);
+    } finally {
+      setDeleting(false);
     }
-    onChanged();
-    onToast(locale === 'zh' ? `已删除连接 ${id}` : `Deleted ${id}`);
   };
 
   const handleExport = async () => {
@@ -330,7 +344,12 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                       <button className="btn btn-sm" onClick={() => openEdit(c)}>
                         <Edit3 size={12} />
                       </button>
-                      <button className="btn btn-sm btn-danger" onClick={() => handleDelete(c.id)}>
+                      <button
+                        className="btn btn-sm btn-danger"
+                        title={t(locale, 'delete')}
+                        aria-label={t(locale, 'delete')}
+                        onClick={() => setDeleteTarget(c)}
+                      >
                         <Trash2 size={12} />
                       </button>
                     </div>
@@ -515,6 +534,31 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                   {t(locale, 'save')}
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="modal-backdrop" onClick={() => !deleting && setDeleteTarget(null)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="row-flex" style={{ color: 'var(--text-danger)' }}>
+              <Trash2 size={16} />
+              <strong>
+                {t(locale, 'delete')} — {deleteTarget.name || deleteTarget.id}
+              </strong>
+            </div>
+            <div style={{ fontSize: 12, lineHeight: 1.5 }}>{t(locale, 'confirmDeleteConn')}</div>
+            <div className="muted mono" style={{ fontSize: 11 }}>
+              {deleteTarget.id} ({deleteTarget.kind})
+            </div>
+            <div className="row-flex" style={{ justifyContent: 'flex-end' }}>
+              <button className="btn" onClick={() => setDeleteTarget(null)} disabled={deleting}>
+                {t(locale, 'cancel')}
+              </button>
+              <button className="btn btn-danger" onClick={handleConfirmDelete} disabled={deleting}>
+                {t(locale, 'delete')}
+              </button>
             </div>
           </div>
         </div>

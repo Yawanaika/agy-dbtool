@@ -36,7 +36,7 @@ class DbToolBridge {
     }
     if (!this.connecting) {
       this.connecting = (async () => {
-        const app = new App({ name: 'AGY DB Tool', version: '1.0.0' }, {});
+        const app = new App({ name: 'AGY DB Tool', version: '1.0.1' }, {});
         // Register handlers BEFORE connect() so no initial notification is missed.
         app.ontoolresult = (result) => {
           const sc = (result as { structuredContent?: unknown })?.structuredContent;

@@ -366,7 +366,7 @@ export function createAgyDbToolServer(dataDir?: string): {
   const service = new DbToolService(store);
 
   const server = new Server(
-    { name: 'agy-dbtool', version: '1.0.0' },
+    { name: 'agy-dbtool', version: '1.0.1' },
     {
       capabilities: {
         tools: {},

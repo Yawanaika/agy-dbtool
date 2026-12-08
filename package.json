@@ -1,6 +1,6 @@
 {
   "name": "agy-dbtool",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Dedicated Antigravity (AGY) database plugin: safe multi-database MCP server & MCP App UI for MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped ro/rw grants, danger confirmation, audit log, SQL console, and data transfer.",
   "type": "module",
   "license": "MIT",
@@ -28,7 +28,7 @@
     "sql"
   ],
   "bin": {
-    "agy-dbtool": "./bin/cli.mjs"
+    "agy-dbtool": "bin/cli.mjs"
   },
   "files": [
     "bin/",
