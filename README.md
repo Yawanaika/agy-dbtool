@@ -16,11 +16,11 @@ A native **Google Antigravity (AGY)** multi-database plugin, MCP server, and int
 
 **Multi-Tab Data Browser & Tree Explorer** — browse MySQL, PostgreSQL, SQLite, Redis, and MongoDB side by side with visual filtering and one-click `@` context attachment:
 
-![AGY DB Tool — Multi-Tab Data Browser](docs/images/screenshot-browse.png)
+![AGY DB Tool — Multi-Tab Data Browser](https://raw.githubusercontent.com/Yawanaika/agy-dbtool/main/docs/images/screenshot-browse.png)
 
 **CodeMirror 6 SQL Console** — dialect-aware syntax highlighting, schema autocomplete, sticky transactions, and sortable CSV/JSON export:
 
-![AGY DB Tool — CodeMirror 6 SQL Console](docs/images/screenshot-console.png)
+![AGY DB Tool — CodeMirror 6 SQL Console](https://raw.githubusercontent.com/Yawanaika/agy-dbtool/main/docs/images/screenshot-console.png)
 
 ---
 

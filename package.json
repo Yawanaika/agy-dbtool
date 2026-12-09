@@ -1,6 +1,6 @@
 {
   "name": "agy-dbtool",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Multi-database MCP server & interactive MCP App console for Google Antigravity (AGY): MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped ro/rw grants, danger confirmation, audit log, CodeMirror SQL console, and cross-DB data transfer.",
   "type": "module",
   "license": "MIT",

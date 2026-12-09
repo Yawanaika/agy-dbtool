@@ -1,7 +1,7 @@
 {
   "name": "agy-dbtool",
   "displayName": "AGY DB Tool",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Multi-database MCP server & interactive console for Google Antigravity (AGY): MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped ro/rw grants, danger confirmation, audit logs, data browser, SQL console, and cross-DB data transfer.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
