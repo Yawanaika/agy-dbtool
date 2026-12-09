@@ -12,6 +12,18 @@
 
 ---
 
+## 控制台预览
+
+**Navicat 式多页签数据浏览与树形导航** — 统一浏览 MySQL、PostgreSQL、SQLite、Redis 与 MongoDB，支持可视化筛选与一键 `@` 上下文注入：
+
+![AGY DB Tool — 多页签数据浏览](docs/images/screenshot-browse.png)
+
+**CodeMirror 6 SQL 控制台** — 按方言自动高亮、表/列元数据补全、粘性事务控制与结果排序/导出：
+
+![AGY DB Tool — CodeMirror 6 SQL 控制台](docs/images/screenshot-console.png)
+
+---
+
 ## 支持的数据库（核心 5 种）
 
 | 类别 | 数据库 | 驱动 | 说明 |
