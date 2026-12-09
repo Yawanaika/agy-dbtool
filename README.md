@@ -1,51 +1,53 @@
-# agy-dbtool
+# agy-dbtool · Multi-Database MCP Server & Interactive Console for Antigravity (AGY)
+
+English | [中文](README.zh.md)
 
 [![npm version](https://img.shields.io/npm/v/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
+[![npm downloads](https://img.shields.io/npm/dm/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
+[![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 
-专用于 **Antigravity (AGY)** 的安全多数据库插件与原生 MCP App 可视化控制台。
-
-> Safe multi-database MCP server & interactive MCP App console built natively for **Antigravity (AGY)** — supporting MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped `ro`/`rw` grants, SHA-256 danger confirmation, audit logging, multi-tab data browser, CodeMirror SQL console, and cross-DB data transfer.
+A native **Google Antigravity (AGY)** multi-database plugin, MCP server, and interactive **SEP-1865 MCP App** console — supporting **MySQL, PostgreSQL, SQLite, Redis, and MongoDB** with project-scoped `ro`/`rw` grants, SHA-256 one-time danger confirmation, append-only audit logs, a Navicat-style multi-tab data browser, a CodeMirror 6 SQL console, and cross-database data transfer (zero local HTTP ports).
 
 ---
 
-## 支持的数据库（核心 5 种）
+## Supported Databases (5 Core Engines)
 
-| 类别 | 数据库 | 驱动 | 说明 |
+| Category | Database | Driver | Capabilities |
 | :--- | :--- | :--- | :--- |
-| 关系型 | **MySQL** | `mysql2` | 完整查询、结构浏览、筛选、事务、传输 |
-| 关系型 | **PostgreSQL** | `pg` | 支持多 Schema、结构浏览、筛选、事务、传输 |
-| 关系型 | **SQLite** | Node 内置 `node:sqlite` | 免原生编译开箱即用（同时兼容 `better-sqlite3` 回退） |
-| NoSQL | **Redis** | `redis` (v5) | 键空间浏览、命令执行、通过 `__redis_keys` envelope 参与传输 |
-| NoSQL | **MongoDB** | `mongodb` | 原生 ESM 直连、集合浏览、聚合与 CRUD、跨库传输 |
+| Relational | **MySQL** | `mysql2` | Full query/execute, schema browser, visual filters, transactions, cross-DB transfer |
+| Relational | **PostgreSQL** | `pg` | Multi-schema support, schema browser, visual filters, transactions, cross-DB transfer |
+| Relational | **SQLite** | Node built-in `node:sqlite` | Zero native compilation out of the box (with `better-sqlite3` fallback) |
+| NoSQL | **Redis** | `redis` (v5) | Keyspace browser, command execution, transfer via `__redis_keys` envelope |
+| NoSQL | **MongoDB** | `mongodb` | Native ESM direct connection, collection browser, aggregation & CRUD, cross-DB transfer |
 
-方言差异统一收敛在适配器内部，对上层暴露一致的 `?` 参数占位符与标准结果结构。
+Dialect differences are encapsulated inside each adapter, exposing unified `?` parameter placeholders and normalized result payloads to upper layers.
 
 ---
 
-## 快速安装
+## Quick Install
 
-### 方式一：一键安装为 Antigravity 插件（推荐）
+### Option 1: One-Click Install as an Antigravity Plugin (Recommended)
 
-要求 Node.js `>= 22.5.0`。运行以下命令即可自动部署完整 AGY 插件包（包含 `plugin.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/db-admin`、MCP 服务端与单文件 MCP App UI）至 `~/.gemini/config/plugins/agy-dbtool`：
+Requires Node.js `>= 22.5.0`. Run the following command to deploy the complete AGY plugin bundle (`plugin.json`, `mcp_config.json`, `rules/AGENTS.md`, `skills/db-admin`, MCP server, and single-file MCP App UI) to `~/.gemini/config/plugins/agy-dbtool`:
 
 ```bash
 npx -y agy-dbtool install
 ```
 
-安装完成后，在 Antigravity 的 **Customizations / Plugins** 页面即可看到 **AGY DB Tool**（自动生效或刷新 MCP Servers 后启用）。
+After installing, open **Customizations / Plugins** in Antigravity (or refresh MCP servers) — **AGY DB Tool** appears in the side-pane `+` menu and global sidebar automatically.
 
-常用 CLI 命令：
+Useful CLI commands:
 
 ```bash
-npx -y agy-dbtool status      # 查看安装状态与数据目录
-npx -y agy-dbtool uninstall   # 卸载插件（自动保留用户连接与审计数据）
+npx -y agy-dbtool status      # Show install status and data directory
+npx -y agy-dbtool uninstall   # Remove plugin bundle (preserves user connections & audit data)
 ```
 
-### 方式二：作为独立 MCP Server 使用
+### Option 2: Standalone MCP Server
 
-如果你只需要在支持 MCP / MCP App（SEP-1865）的宿主中单独挂载服务端，可直接配置：
+If you only want to mount the MCP / MCP App (SEP-1865) server in any compatible MCP client:
 
 ```json
 {
@@ -58,9 +60,9 @@ npx -y agy-dbtool uninstall   # 卸载插件（自动保留用户连接与审计
 }
 ```
 
-可通过 `--data-dir=/path/to/data` 或环境变量 `AGY_DBTOOL_DATA_DIR` 指定数据持久化目录。
+You can override the persistent data directory via `--data-dir=/path/to/data` or the `AGY_DBTOOL_DATA_DIR` environment variable.
 
-### 方式三：从源码开发安装
+### Option 3: Install from Source (Development)
 
 ```bash
 git clone https://github.com/Yawanaika/agy-dbtool.git
@@ -72,101 +74,107 @@ node bin/cli.mjs install --link
 
 ---
 
-## 核心特性
+## Core Capabilities
 
-### 1. 原生 MCP 服务端（`agy-dbtool_dbtool`）
+### 1. Native MCP Server (`agy-dbtool_dbtool`)
 
-对模型仅暴露 **2 个工具**，保持低上下文开销、无工具选择歧义：
+Exposes only **2 model-facing tools** for minimal context overhead and zero tool-selection ambiguity:
 
-| 工具 | 作用 |
+| Tool | Purpose |
 | :--- | :--- |
-| `db_manager` | 单工具 6 action：`list_connections` / `query` / `execute` / `schema` / `preview` / `run_script` |
-| `open_db_console` | 打开交互式 DB Tool 面板，提供 `aux_pane`（侧边栏）与 `global`（左侧导航全局页）双入口 |
+| `db_manager` | Unified 6-action database tool: `list_connections`, `query`, `execute`, `schema`, `preview`, `run_script` |
+| `open_db_console` | Opens the interactive DB Tool MCP App in `aux_pane` (side panel) or `global` (left sidebar) |
 
-另外内置 6 个 App 专用工具（`_meta.ui.visibility: ["app"]`：`app_state`、`app_connections`、`app_grants`、`app_browse`、`app_console`、`app_transfer`），供内置 MCP App 通过标准 MCP 通道直接调用，**无需开放本地 HTTP 端口**，零 CORS/CSRF 暴露面。
+Six internal App-only tools (`_meta.ui.visibility: ["app"]`: `app_state`, `app_connections`, `app_grants`, `app_browse`, `app_console`, `app_transfer`) are called exclusively by the embedded MCP App over standard MCP JSON-RPC — **no local HTTP port**, zero CORS/CSRF exposure.
 
-### 2. 原生 MCP App 可视化控制台（SEP-1865）
+### 2. Native SEP-1865 MCP App Visual Console
 
-单文件内置 UI，自动跟随 Antigravity 亮/暗主题与宿主 CSS 变量，支持中英双语切换，控制台标签与历史由服务端持久落盘：
+Single-file bundled UI that adapts automatically to Antigravity light/dark themes and host CSS variables, with bilingual English/Chinese switching and server-persisted tabs & history:
 
-- **连接管理**：按数据库类型分组卡片、表单/URL 双模式编辑、单连接与一键连通性测试、scrypt + AES-256-GCM 加密导出与导入。
-- **项目授权（`ro` / `rw`）**：按工作区路径精细授权，并支持可选全局通配符 `*` 回退（显式项目配置优先覆盖 `*`）；权限变更或降级实时作废旧连接与活动事务。
-- **数据浏览**：
-  - 树形展开（连接 → 库 → Schema → 表/视图）与跨库表名搜索。
-  - Navicat 式**多页签**浏览：每个页签独立保存筛选条件、分页与数据，切换不丢状态。
-  - 20 种操作符的 AND/OR 筛选构建器（支持取反、区间、列表、空值判断），全部参数化绑定。
-  - 单元格详情栏与 `@` 上下文注入：通过 MCP App `updateModelContext` 一键把 `@database` / `@db` / `@col` / `@row` 上下文附加到对话。
-- **SQL 控制台**：
-  - CodeMirror 6 多标签编辑器，按方言自动切换高亮与表/列元数据补全，支持 `sql-formatter` 一键格式化。
-  - 结果三态排序、分页、CSV / JSON 导出与历史回填。
-  - `rw` 授权下支持粘性连接事务（`BEGIN` / `COMMIT` / `ROLLBACK`，空闲 5 分钟自动回滚并记入审计）。
-  - 支持直接运行受控沙箱脚本（`run_script`）。
-- **跨库数据传输**：
-  - 支持 5 种数据库间表级迁移，提供 `insert` / `ignore` / `replace` / `truncate` 四种写入模式。
-  - 统一中间类型模型、目标表自动建表（DDL 生成）、外键依赖拓扑排序（Tarjan SCC + Kahn）。
-  - Redis 通过固定 `__redis_keys` envelope 表降级参与导入导出。
-  - 实时进度轮询、任务取消与按项目隔离的传输历史/日志。
-- **全量审计**：每次操作（含只读查询、写入、待确认与拒绝）均追加写入 `audit.jsonl`，面板支持按结果/危险级别实时筛选。
+- **Connection Manager**: Grouped database cards by engine, form & URI dual editing modes, single and batch connectivity checks, and `scrypt` + AES-256-GCM encrypted backup export/import.
+- **Project-Scoped Grants (`ro` / `rw`)**: Fine-grained authorization per workspace path with optional global wildcard `*` fallback (explicit project rules override `*`); revoking or downgrading immediately invalidates active pools and transactions.
+- **Multi-Tab Data Browser**:
+  - Tree navigation (Connection → Database → Schema → Table/View) with cross-database table search.
+  - Navicat-style **multi-tab** browsing with independent filter state, pagination, and cached rows per tab.
+  - Visual AND/OR filter builder with 20 parameterized operators (negation, ranges, lists, null checks).
+  - Cell inspector drawer and one-click `@database` / `@db` / `@col` / `@row` chat context injection via MCP App `updateModelContext`.
+- **CodeMirror 6 SQL Console**:
+  - Multi-tab editor with dialect-aware syntax highlighting, table/column schema autocomplete, and one-click `sql-formatter` formatting.
+  - Tri-state result sorting, pagination, CSV/JSON export, and query history replay.
+  - Sticky-connection transactions under `rw` grants (`BEGIN` / `COMMIT` / `ROLLBACK`, auto-rollback & audit after 5 minutes idle).
+  - Controlled sandbox script execution (`run_script`).
+- **Cross-Database Data Transfer**:
+  - Table-level migration across all 5 engines with `insert` / `ignore` / `replace` / `truncate` write modes.
+  - Unified intermediate type model, automatic target DDL generation, and foreign-key dependency topological sorting (Tarjan SCC + Kahn).
+  - Redis support via the fixed `__redis_keys` envelope table.
+  - Real-time progress polling, cancellation, and per-project isolated transfer logs.
+- **Full Audit Log**: Every operation (reads, writes, pending confirmations, denials) is appended to `audit.jsonl` and filterable by status or risk level in the console.
 
-### 3. 纵深安全模型
+### 3. Defense-in-Depth Security Model
 
-- **凭据最小暴露**：`secrets.json`、`grants.json`、`transfer-config.json`、`ui-state.json` 均以 `0600` 权限落盘；密码与敏感连接串永不返回给模型或前端 UI。
-- **项目级隔离**：未授权的工作区默认拒绝访问（除非显式授予项目权限或配置全局 `*` 授权）。
-- **危险操作二次确认**：DDL、`DROP` / `TRUNCATE`、无条件 `DELETE`/`UPDATE`、`FLUSHALL`、`dropDatabase` 等高危操作强制返回 `NEEDS_CONFIRMATION` 与一次性 SHA-256 + 作用域绑定的 `challengeId`（5 分钟有效、用后即废），对话与控制台共用同一套闸门，均无法绕过。
-- **脚本沙箱隔离**：`run_script` 在独立子进程 + Node `--permission`（禁用文件系统）+ `node:vm` 中运行，仅注入受限 `db.query` / `db.execute` 句柄，超时 60 秒进程级 `SIGKILL` 强杀。
+- **Least-Privilege Credential Storage**: `secrets.json`, `grants.json`, `transfer-config.json`, and `ui-state.json` are written with `0600` permissions; passwords and raw connection URIs are never returned to the model or frontend UI.
+- **Workspace Isolation**: Unauthorized workspaces are denied by default unless explicitly granted or covered by an opt-in global `*` rule.
+- **One-Time Danger Confirmation**: High-risk operations (DDL, `DROP` / `TRUNCATE`, unfiltered `DELETE` / `UPDATE`, `FLUSHALL`, `dropDatabase`, etc.) enforce `NEEDS_CONFIRMATION` with a scope-bound SHA-256 `challengeId` (5-minute TTL, single-use) shared across both Agent and Console.
+- **Sandboxed Script Runner**: `run_script` runs in an isolated child process with Node `--permission` (filesystem disabled) + `node:vm`, injecting only scoped `db.query` / `db.execute` handles with a 60-second `SIGKILL` timeout.
 
 ---
 
-## 插件目录结构
+## Project Layout
 
 ```text
 agy-dbtool/
-├── plugin.json             # Antigravity 插件清单
-├── mcp_config.json         # MCP 服务端启动配置（使用 ${PLUGIN_ROOT} / ${PLUGIN_DATA}）
-├── assets/logo.svg         # 插件图标
-├── rules/AGENTS.md         # Antigravity 行为规范（自动注入代理上下文）
-├── skills/db-admin/        # 数据库管理 Skill（db-admin）
-├── bin/cli.mjs             # CLI 入口（install / uninstall / status / serve）
+├── plugin.json             # Antigravity plugin manifest
+├── mcp_config.json         # MCP server startup config (${PLUGIN_ROOT} / ${PLUGIN_DATA})
+├── assets/logo.svg         # Plugin icon
+├── rules/AGENTS.md         # Antigravity agent rules (auto-injected)
+├── skills/db-admin/        # Database administration skill (db-admin)
+├── bin/cli.mjs             # CLI entrypoint (install / uninstall / status / serve)
 ├── src/
-│   ├── adapters/           # MySQL / PostgreSQL / SQLite / Redis / MongoDB 适配器与传输实现
-│   ├── app/                # React + CodeMirror 6 单文件 MCP App UI
-│   ├── guard/              # 语句风险分级与一次性确认挑战
-│   ├── mcp/                # 原生 MCP 服务端（stdio）
-│   ├── script/             # run_script 隔离沙箱执行器
-│   ├── store/              # 0600 持久化存储、加密导入导出、审计与状态管理
-│   ├── manager.ts          # 核心服务编排与工具路由
-│   └── transfer.ts         # 跨库数据传输引擎
-└── tests/                  # Vitest 核心与 MCP 契约测试
+│   ├── adapters/           # MySQL / PostgreSQL / SQLite / Redis / MongoDB adapters & transfer
+│   ├── app/                # React + CodeMirror 6 single-file MCP App UI
+│   ├── guard/              # SQL/NoSQL risk classifier & SHA-256 one-time challenge store
+│   ├── mcp/                # Native MCP stdio server + SEP-1865 resource provider
+│   ├── script/             # Isolated run_script sandbox worker
+│   ├── store/              # 0600 persistent storage, encrypted backup, audit & UI state
+│   ├── manager.ts          # Service orchestrator & tool dispatcher
+│   └── transfer.ts         # Cross-database data transfer engine
+└── tests/                  # Vitest unit & MCP contract tests
 ```
 
 ---
 
-## 数据目录
+## Data Directory
 
-Antigravity 运行时默认将数据保存在 `${PLUGIN_DATA}`（通常为 `~/.gemini/antigravity/plugin_data/agy-dbtool`），也可通过 `--data-dir` 或 `AGY_DBTOOL_DATA_DIR` 覆盖：
+Defaults to `${PLUGIN_DATA}` in Antigravity (typically `~/.gemini/antigravity/plugin_data/agy-dbtool`), overridable via `--data-dir` or `AGY_DBTOOL_DATA_DIR`:
 
-- `connections.json` — 脱敏连接元数据
-- `secrets.json` (`0600`) — 密码与完整连接串
-- `grants.json` (`0600`) — 项目级与全局 `ro`/`rw` 授权
-- `transfer-config.json` (`0600`) — 项目级数据传输配置
-- `ui-state.json` (`0600`) — 控制台多标签、历史与语言偏好
-- `audit.jsonl` — 全量操作审计日志
-- `transfer-log.jsonl` — 数据传输过程与历史日志
+- `connections.json` — sanitized connection metadata
+- `secrets.json` (`0600`) — passwords and full connection URIs
+- `grants.json` (`0600`) — per-project and optional global `ro`/`rw` grants
+- `transfer-config.json` (`0600`) — per-project transfer presets
+- `ui-state.json` (`0600`) — console tabs, query history, and language preference
+- `audit.jsonl` — append-only full audit trail
+- `transfer-log.jsonl` — data transfer history and progress logs
 
 ---
 
-## 本地开发与验证
+## Development & Testing
 
 ```bash
 npm install
-npm run typecheck   # 校验服务端与前端双 tsconfig
-npm run build       # 构建 dist/mcp/server.js、dist/script/worker.cjs 与 dist/app/index.html
-npm test            # 运行 Vitest 自动化测试
+npm run typecheck   # Type-check both server & app tsconfigs
+npm run build       # Build dist/mcp/server.js, dist/script/worker.cjs & dist/app/index.html
+npm test            # Run Vitest test suite
 ```
 
 ---
 
-## 致谢与协议
+## Related AGY Plugins
 
-- 架构与交互灵感参考自开源项目 [dsh-db-tool](https://github.com/mengqi1436/dsh-db-tool)，并面向 Antigravity 原生插件体系与 SEP-1865 MCP App 协议进行了全面重构。
-- 本项目基于 [MIT License](LICENSE) 开源。
+- **[agy-sshtool](https://github.com/Yawanaika/agy-sshtool)** — Native SSH & SFTP MCP server + pure-MCP `xterm.js` terminal, port-forwarding tunnels, and cluster execution console for Antigravity (AGY).
+
+---
+
+## Acknowledgements & License
+
+- Architecture and UX inspired by [dsh-db-tool](https://github.com/mengqi1436/dsh-db-tool), re-architected natively for the Antigravity plugin system and SEP-1865 MCP App protocol.
+- Licensed under the [MIT License](LICENSE).

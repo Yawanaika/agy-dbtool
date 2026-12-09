@@ -1,7 +1,7 @@
 {
   "name": "agy-dbtool",
   "version": "1.0.1",
-  "description": "Dedicated Antigravity (AGY) database plugin: safe multi-database MCP server & MCP App UI for MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped ro/rw grants, danger confirmation, audit log, SQL console, and data transfer.",
+  "description": "Multi-database MCP server & interactive MCP App console for Google Antigravity (AGY): MySQL, PostgreSQL, SQLite, Redis, and MongoDB with project-scoped ro/rw grants, danger confirmation, audit log, CodeMirror SQL console, and cross-DB data transfer.",
   "type": "module",
   "license": "MIT",
   "author": "Yawanaika",
@@ -15,17 +15,29 @@
   "homepage": "https://github.com/Yawanaika/agy-dbtool#readme",
   "keywords": [
     "antigravity",
+    "google-antigravity",
     "agy",
     "agy-plugin",
+    "antigravity-plugin",
     "mcp",
+    "mcp-server",
     "mcp-app",
+    "mcp-apps",
+    "model-context-protocol",
+    "sep-1865",
+    "ai-agent",
     "database",
+    "database-client",
     "mysql",
     "postgresql",
+    "postgres",
     "sqlite",
     "redis",
     "mongodb",
-    "sql"
+    "sql",
+    "nosql",
+    "sql-console",
+    "data-transfer"
   ],
   "bin": {
     "agy-dbtool": "bin/cli.mjs"
@@ -39,6 +51,7 @@
     "plugin.json",
     "mcp_config.json",
     "README.md",
+    "README.zh.md",
     "LICENSE"
   ],
   "publishConfig": {
