@@ -120,7 +120,12 @@ function resolveModelProjectPath(requested: string | undefined, roots: string[],
   return GLOBAL_PROJECT_KEY;
 }
 
-const DB_MANAGER_DESCRIPTION = `AGY DB Tool (agy-dbtool) — safely operate configured databases (MySQL, PostgreSQL, SQLite, Redis, MongoDB).
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+const TOOLS: Tool[] = [
+  {
+    name: 'db_manager',
+    description: `AGY DB Tool (agy-dbtool) — safely operate configured databases (MySQL, PostgreSQL, SQLite, Redis, MongoDB).
 
 Security & Authorization Model:
 - Every connection requires project-level ro (read-only) or rw (read-write) grant (or explicit global '*' grant).
@@ -137,14 +142,14 @@ Actions:
 - execute: write/DDL statement (conn_id, statement, params?, database?, challenge_id?).
 - schema: inspect databases (no database/table), tables (with database), or columns (with table).
 - preview: paginate table rows, limit <= 50 (conn_id, table, database?, limit?, offset?).
-- run_script: sandboxed JS in isolated child process (--permission + vm, 60s timeout) with db.query/db.execute (requires rw).`;
-
-const APP_ONLY_META = { ui: { visibility: ['app'] } };
-
-const TOOLS: Tool[] = [
-  {
-    name: 'db_manager',
-    description: DB_MANAGER_DESCRIPTION,
+- run_script: sandboxed JS in isolated child process (--permission + vm, 60s timeout) with db.query/db.execute (requires rw).`,
+    annotations: {
+      title: 'Database Manager',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -181,6 +186,13 @@ const TOOLS: Tool[] = [
     name: 'open_db_console',
     description:
       'Open the interactive AGY DB Tool visual console in the side pane (or global sidebar): manage connections, project ro/rw grants, multi-tab data browser with filters & chat context pills, CodeMirror SQL console with transactions, cross-DB data transfer, and audit logs.',
+    annotations: {
+      title: 'Open DB Console',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -209,6 +221,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_state',
     description: 'App-only: fetch full UI state/roots or persist UI state.',
+    annotations: {
+      title: 'App UI State',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -223,6 +242,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_connections',
     description: 'App-only: manage connections (CRUD, test, test_draft, encrypted export/import).',
+    annotations: {
+      title: 'Manage Connections',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -240,6 +266,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_grants',
     description: 'App-only: grant/revoke project permissions and read audit logs.',
+    annotations: {
+      title: 'Manage Project Grants & Audit',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -256,6 +289,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_browse',
     description: 'App-only: browse databases, schemas, tables, search tables, describe schema, preview & filter rows.',
+    annotations: {
+      title: 'Browse Database Schema & Rows',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -282,6 +322,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_console',
     description: 'App-only: execute queries, writes, scripts, and stateful console transactions.',
+    annotations: {
+      title: 'Execute Console Queries & Transactions',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -306,6 +353,13 @@ const TOOLS: Tool[] = [
   {
     name: 'app_transfer',
     description: 'App-only: manage cross-DB data transfer config, start/cancel tasks, progress, history, logs.',
+    annotations: {
+      title: 'Cross-Database Data Transfer',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: 'object',
       properties: {
@@ -366,7 +420,7 @@ export function createAgyDbToolServer(dataDir?: string): {
   const service = new DbToolService(store);
 
   const server = new Server(
-    { name: 'agy-dbtool', version: '1.0.2' },
+    { name: 'agy-dbtool', version: '1.0.3' },
     {
       capabilities: {
         tools: {},

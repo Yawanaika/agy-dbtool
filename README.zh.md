@@ -7,6 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
+[![M8venScore](https://m8ven.ai/badge/mcp/yawanaika/agy-dbtool)](https://m8ven.ai/mcp/yawanaika/agy-dbtool?s=readme)
 
 专用于 **Google Antigravity (AGY)** 的安全多数据库插件、MCP 服务端与原生 **SEP-1865 MCP App** 可视化控制台 —— 支持 **MySQL、PostgreSQL、SQLite、Redis 与 MongoDB**，提供项目级 `ro`/`rw` 授权、SHA-256 一次性危险操作确认、全量审计日志、Navicat 式多页签数据浏览、CodeMirror 6 SQL 控制台与跨库数据传输（零本地 HTTP 端口）。
 

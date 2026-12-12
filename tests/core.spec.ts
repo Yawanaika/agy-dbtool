@@ -220,7 +220,7 @@ describe('SQLite end-to-end: auth, CRUD, filter, danger confirmation, script san
 });
 
 describe('MCP Server & MCP App contract', () => {
-  it('exposes exactly 2 model tools, 6 app-only tools, and ui:// resource', async () => {
+  it('exposes exactly 2 model tools, 6 app-only tools, complete annotations, and ui:// resource', async () => {
     const dir = makeTempDir();
     const { server, service } = createAgyDbToolServer(dir);
     try {
@@ -230,7 +230,20 @@ describe('MCP Server & MCP App contract', () => {
       const readRes = handlers.get(ReadResourceRequestSchema.shape.method.value)!;
       const callTool = handlers.get(CallToolRequestSchema.shape.method.value)!;
 
-      const { tools } = (await listTools({ method: 'tools/list', params: {} })) as { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+      const { tools } = (await listTools({ method: 'tools/list', params: {} })) as {
+        tools: Array<{
+          name: string;
+          description?: string;
+          annotations?: {
+            title?: string;
+            readOnlyHint?: boolean;
+            destructiveHint?: boolean;
+            idempotentHint?: boolean;
+            openWorldHint?: boolean;
+          };
+          _meta?: Record<string, unknown>;
+        }>;
+      };
       const modelTools = tools.filter((t) => {
         const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
         return !vis || vis.includes('model');
@@ -240,9 +253,46 @@ describe('MCP Server & MCP App contract', () => {
         return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
       });
       expect(modelTools.map((t) => t.name).sort()).toEqual(['db_manager', 'open_db_console']);
-      expect(appOnlyTools.length).toBe(6);
+      expect(appOnlyTools.map((t) => t.name).sort()).toEqual([
+        'app_browse',
+        'app_connections',
+        'app_console',
+        'app_grants',
+        'app_state',
+        'app_transfer',
+      ]);
 
-      const openTool = tools.find((t) => t.name === 'open_db_console')!;
+      // Every tool must declare non-empty description and all 4 boolean MCP annotation hints
+      for (const tool of tools) {
+        expect(typeof tool.description).toBe('string');
+        expect(tool.description!.trim().length).toBeGreaterThan(10);
+        expect(typeof tool.annotations?.readOnlyHint).toBe('boolean');
+        expect(typeof tool.annotations?.destructiveHint).toBe('boolean');
+        expect(typeof tool.annotations?.idempotentHint).toBe('boolean');
+        expect(typeof tool.annotations?.openWorldHint).toBe('boolean');
+      }
+
+      const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.get('open_db_console')?.annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+      expect(byName.get('app_browse')?.annotations).toMatchObject({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      });
+      expect(byName.get('db_manager')?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      });
+
+      const openTool = byName.get('open_db_console')!;
       expect((openTool._meta?.ui as { resourceUri?: string })?.resourceUri).toBe(APP_RESOURCE_URI);
 
       const { resources } = (await listRes({ method: 'resources/list', params: {} })) as { resources: Array<{ uri: string; mimeType: string }> };
@@ -260,6 +310,219 @@ describe('MCP Server & MCP App contract', () => {
       };
       expect(launch.isError).toBe(false);
       expect(Array.isArray(launch.structuredContent?.connections)).toBe(true);
+    } finally {
+      await service.dispose();
+    }
+  });
+
+  it('invokes all 8 MCP tools (db_manager, open_db_console, app_state, app_connections, app_grants, app_browse, app_console, app_transfer) end-to-end', async () => {
+    const dir = makeTempDir();
+    const srcDb = path.join(dir, 'mcp-src.db');
+    const dstDb = path.join(dir, 'mcp-dst.db');
+    const { server, service } = createAgyDbToolServer(path.join(dir, 'data'));
+
+    type CallToolRes = {
+      isError?: boolean;
+      content: Array<{ type: string; text: string }>;
+      structuredContent?: Record<string, unknown>;
+    };
+    const handlers = (server as unknown as { _requestHandlers: Map<string, (req: unknown) => Promise<unknown>> })._requestHandlers;
+    const callTool = async (name: string, args: Record<string, unknown>): Promise<CallToolRes> =>
+      (await handlers.get(CallToolRequestSchema.shape.method.value)!({
+        method: 'tools/call',
+        params: { name, arguments: args },
+      })) as CallToolRes;
+
+    try {
+      const projectPath = '/workspace/mcp-test';
+
+      // 1. app_state: get & patch_ui
+      const patched = await callTool('app_state', {
+        op: 'patch_ui',
+        patch: { activeProject: projectPath },
+      });
+      expect(patched.structuredContent?.ok).toBe(true);
+      const stateRes = await callTool('app_state', { op: 'get', projectPath });
+      expect(stateRes.structuredContent?.ok).toBe(true);
+
+      // 2. app_connections: create, list, update, test, export, remove
+      const createdSrc = await callTool('app_connections', {
+        op: 'create',
+        payload: { id: 'src', kind: 'sqlite', name: 'Source DB', fields: { database: srcDb } },
+      });
+      expect(createdSrc.structuredContent?.ok).toBe(true);
+      const createdDst = await callTool('app_connections', {
+        op: 'create',
+        payload: { id: 'dst', kind: 'sqlite', name: 'Target DB', fields: { database: dstDb } },
+      });
+      expect(createdDst.structuredContent?.ok).toBe(true);
+      const updatedSrc = await callTool('app_connections', {
+        op: 'update',
+        id: 'src',
+        payload: { name: 'Source SQLite' },
+      });
+      expect(updatedSrc.structuredContent?.ok).toBe(true);
+      const listedConns = await callTool('app_connections', { op: 'list' });
+      expect(listedConns.structuredContent?.ok).toBe(true);
+      expect((listedConns.structuredContent?.data as Array<{ id: string }>).map((c) => c.id).sort()).toEqual(['dst', 'src']);
+      const testedSrc = await callTool('app_connections', { op: 'test', id: 'src' });
+      expect(testedSrc.structuredContent?.ok).toBe(true);
+      const exported = await callTool('app_connections', {
+        op: 'export',
+        payload: { passphrase: 'test-passphrase-123' },
+      });
+      expect(exported.structuredContent?.ok).toBe(true);
+
+      // 3. app_grants: grant & audit_tail
+      const grantSrc = await callTool('app_grants', { op: 'grant', projectPath, connId: 'src', mode: 'rw' });
+      expect(grantSrc.structuredContent?.ok).toBe(true);
+      const grantDst = await callTool('app_grants', { op: 'grant', projectPath, connId: 'dst', mode: 'rw' });
+      expect(grantDst.structuredContent?.ok).toBe(true);
+
+      // 4. open_db_console: open with pre-selected tab/connection
+      const opened = await callTool('open_db_console', {
+        tab: 'console',
+        project_path: projectPath,
+        conn_id: 'src',
+      });
+      expect(opened.isError).toBe(false);
+      expect((opened.structuredContent?.initial as { tab?: string; connId?: string })?.tab).toBe('console');
+
+      // 5. app_console: execute DDL (with challenge), insert, query, tx_begin/tx_exec/tx_commit
+      const ddl = 'CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)';
+      const ddlChallenge = await callTool('app_console', {
+        op: 'execute',
+        projectPath,
+        connId: 'src',
+        statement: ddl,
+      });
+      expect(ddlChallenge.structuredContent?.code).toBe('NEEDS_CONFIRMATION');
+      const ddlDone = await callTool('app_console', {
+        op: 'execute',
+        projectPath,
+        connId: 'src',
+        statement: ddl,
+        challengeId: String(ddlChallenge.structuredContent?.challengeId),
+      });
+      expect(ddlDone.structuredContent?.ok).toBe(true);
+
+      const inserted = await callTool('app_console', {
+        op: 'execute',
+        projectPath,
+        connId: 'src',
+        statement: 'INSERT INTO items (id, label) VALUES (?, ?)',
+        params: [1, 'alpha'],
+      });
+      expect(inserted.structuredContent?.ok).toBe(true);
+
+      const scriptCount = await callTool('app_console', {
+        op: 'run_script',
+        projectPath,
+        connId: 'src',
+        code: 'const r = await db.query("SELECT COUNT(*) FROM items"); return r.rows[0][0];',
+      });
+      expect(scriptCount.structuredContent?.ok).toBe(true);
+      expect(scriptCount.structuredContent?.data).toBe(1);
+
+      const queryRes = await callTool('app_console', {
+        op: 'query',
+        projectPath,
+        connId: 'src',
+        sql: 'SELECT id, label FROM items',
+      });
+      expect(queryRes.structuredContent?.ok).toBe(true);
+      expect((queryRes.structuredContent?.data as { rowCount: number }).rowCount).toBe(1);
+
+      // 6. app_browse: databases, tables, search_tables, schema, preview, preview_filters
+      const dbs = await callTool('app_browse', { op: 'databases', projectPath, connId: 'src' });
+      expect(dbs.structuredContent?.ok).toBe(true);
+      const tbls = await callTool('app_browse', { op: 'tables', projectPath, connId: 'src' });
+      expect((tbls.structuredContent?.data as Array<{ name: string }>).map((t) => t.name)).toContain('items');
+      const searched = await callTool('app_browse', { op: 'search_tables', projectPath, connId: 'src', keyword: 'item' });
+      expect(searched.structuredContent?.ok).toBe(true);
+      const schemaRes = await callTool('app_browse', { op: 'schema', projectPath, connId: 'src', table: 'items' });
+      expect(schemaRes.structuredContent?.ok).toBe(true);
+      const previewRes = await callTool('app_browse', { op: 'preview', projectPath, connId: 'src', table: 'items', limit: 10 });
+      expect((previewRes.structuredContent?.data as { rowCount: number }).rowCount).toBe(1);
+      const filteredRes = await callTool('app_browse', {
+        op: 'preview_filters',
+        projectPath,
+        connId: 'src',
+        table: 'items',
+        filters: [{ column: 'label', op: 'eq', value: 'alpha' }],
+      });
+      expect((filteredRes.structuredContent?.data as { rowCount: number }).rowCount).toBe(1);
+
+      // 7. db_manager: list_connections, query, schema, preview via MCP handler
+      const dmList = await callTool('db_manager', { action: 'list_connections', project_path: projectPath });
+      expect(dmList.isError).toBe(false);
+      expect(JSON.parse(dmList.content[0]!.text).connections.length).toBe(2);
+      const dmQuery = await callTool('db_manager', {
+        action: 'query',
+        project_path: projectPath,
+        conn_id: 'src',
+        sql: 'SELECT label FROM items WHERE id = ?',
+        params: [1],
+      });
+      expect(dmQuery.isError).toBe(false);
+      expect(JSON.parse(dmQuery.content[0]!.text).rows[0][0]).toBe('alpha');
+
+      // 8. app_transfer: config_get, config_set, start (with challenge), progress, live, history, logs, history_clear
+      const cfgGet = await callTool('app_transfer', { op: 'config_get', projectPath });
+      expect(cfgGet.structuredContent?.ok).toBe(true);
+      const cfgSet = await callTool('app_transfer', {
+        op: 'config_set',
+        projectPath,
+        payload: { batchSize: 100 },
+      });
+      expect(cfgSet.structuredContent?.ok).toBe(true);
+      const transferChallenge = await callTool('app_transfer', {
+        op: 'start',
+        projectPath,
+        payload: { sourceConnId: 'src', targetConnId: 'dst', tables: ['items'], writeMode: 'insert' },
+      });
+      expect(transferChallenge.structuredContent?.code).toBe('NEEDS_CONFIRMATION');
+      const transferStarted = await callTool('app_transfer', {
+        op: 'start',
+        projectPath,
+        payload: { sourceConnId: 'src', targetConnId: 'dst', tables: ['items'], writeMode: 'insert' },
+        challengeId: String(transferChallenge.structuredContent?.challengeId),
+      });
+      expect(transferStarted.structuredContent?.ok).toBe(true);
+      const taskId = (transferStarted.structuredContent?.data as { taskId: string }).taskId;
+      for (let i = 0; i < 40; i++) {
+        const prog = await callTool('app_transfer', { op: 'progress', projectPath, taskId });
+        if (!prog.structuredContent?.ok) break;
+        if ((prog.structuredContent.data as { status?: string })?.status !== 'running') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const liveRes = await callTool('app_transfer', { op: 'live', projectPath });
+      expect(liveRes.structuredContent?.ok).toBe(true);
+      const historyRes = await callTool('app_transfer', { op: 'history', projectPath, limit: 10 });
+      expect(historyRes.structuredContent?.ok).toBe(true);
+      const logsRes = await callTool('app_transfer', { op: 'logs', projectPath, limit: 50 });
+      expect(logsRes.structuredContent?.ok).toBe(true);
+      const cleared = await callTool('app_transfer', { op: 'history_clear', projectPath });
+      expect(cleared.structuredContent?.ok).toBe(true);
+
+      // Verify transferred row in dst via db_manager
+      const dstCheck = await callTool('db_manager', {
+        action: 'query',
+        project_path: projectPath,
+        conn_id: 'dst',
+        sql: 'SELECT COUNT(*) FROM items',
+      });
+      expect(dstCheck.isError).toBe(false);
+      expect(JSON.parse(dstCheck.content[0]!.text).rows[0][0]).toBe(1);
+
+      // app_grants audit_tail & revoke + app_connections remove
+      const audit = await callTool('app_grants', { op: 'audit_tail', projectPath, limit: 50 });
+      expect(audit.structuredContent?.ok).toBe(true);
+      expect((audit.structuredContent?.data as unknown[]).length).toBeGreaterThan(0);
+      const revoked = await callTool('app_grants', { op: 'revoke', projectPath, connId: 'dst' });
+      expect(revoked.structuredContent?.ok).toBe(true);
+      const removed = await callTool('app_connections', { op: 'remove', id: 'dst' });
+      expect(removed.structuredContent?.ok).toBe(true);
     } finally {
       await service.dispose();
     }

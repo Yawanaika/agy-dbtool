@@ -7,6 +7,7 @@ English | [中文](README.zh.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
+[![M8venScore](https://m8ven.ai/badge/mcp/yawanaika/agy-dbtool)](https://m8ven.ai/mcp/yawanaika/agy-dbtool?s=readme)
 
 A native **Google Antigravity (AGY)** multi-database plugin, MCP server, and interactive **SEP-1865 MCP App** console — supporting **MySQL, PostgreSQL, SQLite, Redis, and MongoDB** with project-scoped `ro`/`rw` grants, SHA-256 one-time danger confirmation, append-only audit logs, a Navicat-style multi-tab data browser, a CodeMirror 6 SQL console, and cross-database data transfer (zero local HTTP ports).
 
