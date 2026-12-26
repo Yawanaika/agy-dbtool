@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ObjectId } from 'mongodb';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -902,7 +903,7 @@ describe('SQL adapters & normalizeCell hardening', () => {
     const spacedDir = path.join(dir, 'my dir');
     fs.mkdirSync(spacedDir, { recursive: true });
     const dbFile = path.join(spacedDir, 'big.db');
-    const fileUrl = `file://${dbFile.split(path.sep).map(encodeURIComponent).join('/').replace(/^%2F/, '/')}`;
+    const fileUrl = pathToFileURL(dbFile).href;
     expect(resolveFile({ meta: { id: 'sq', kind: 'sqlite' }, url: fileUrl })).toBe(dbFile);
 
     const adapter = await createSqliteAdapter(
