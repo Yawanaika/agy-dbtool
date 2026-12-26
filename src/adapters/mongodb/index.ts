@@ -22,6 +22,7 @@ import type {
   DatabaseAdapter,
   ExecResult,
   NormalizedCell,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -93,21 +94,70 @@ export function escapeMongoRegex(kw: string): string {
   return kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const OID_HEX_RE = /^[0-9a-f]{24}$/i;
+const NUM_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+
+function coerceFilterCandidates(col: string, raw: string): unknown[] {
+  const trimmed = raw.trim();
+  const out: unknown[] = [raw];
+  if (col === '_id' && OID_HEX_RE.test(trimmed)) {
+    out.push(new mongodb.ObjectId(trimmed));
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true') out.push(true);
+  else if (lower === 'false') out.push(false);
+  else if (NUM_LITERAL_RE.test(trimmed)) {
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) out.push(n);
+  }
+  return out;
+}
+
+function parseNumCandidate(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!NUM_LITERAL_RE.test(trimmed)) return undefined;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : undefined;
+}
+
 /** 字段筛选条件 → Mongo filter（countRows/filterRows 共用，Navicat「Filter & Sort」对齐）。
- *  文本包含/开头/结尾复用 $regex 转义；比较类按绑定值原样匹配（BSON 类型敏感）。
+ *  文本包含/开头/结尾复用 $regex 转义；比较类对数字/布尔/24位 ObjectId 做智能类型匹配，
+ *  避免表单字符串与 BSON 数字/布尔/ObjectId 不匹配导致永远查不到结果。
  *  logics 为逐行连接符（logics[i] 连接第 i 与 i+1 个条件），混合连接符按左结合 $and/$or 嵌套；缺省全部用 logic。 */
 export function browseFilterDoc(conds: BrowseFilter[], logic: 'and' | 'or', logics?: Array<'and' | 'or'>): Record<string, unknown> {
   const parts = conds.map((f): Record<string, unknown> => {
     const col = f.column;
     // 锚点（^/$）在转义之后拼接：escapeMongoRegex 会字面化 ^/$，先拼锚点会被当字面字符
     const rex = (escaped: string): Record<string, unknown> => ({ $regex: escaped, $options: 'i' });
+    const cmp = (mongoOp: '$lt' | '$lte' | '$gt' | '$gte'): Record<string, unknown> => {
+      const n = parseNumCandidate(f.value);
+      if (n !== undefined) {
+        return { $or: [{ [col]: { [mongoOp]: n } }, { [col]: { [mongoOp]: f.value } }] };
+      }
+      return { [col]: { [mongoOp]: f.value } };
+    };
+    const betweenClause = (): Record<string, unknown> => {
+      const n1 = parseNumCandidate(f.value);
+      const n2 = parseNumCandidate(f.value2);
+      if (n1 !== undefined && n2 !== undefined) {
+        return { $or: [{ [col]: { $gte: n1, $lte: n2 } }, { [col]: { $gte: f.value, $lte: f.value2 } }] };
+      }
+      return { [col]: { $gte: f.value, $lte: f.value2 } };
+    };
     switch (f.op) {
-      case 'eq': return { [col]: f.value };
-      case 'ne': return { [col]: { $ne: f.value } };
-      case 'lt': return { [col]: { $lt: f.value } };
-      case 'le': return { [col]: { $lte: f.value } };
-      case 'gt': return { [col]: { $gt: f.value } };
-      case 'ge': return { [col]: { $gte: f.value } };
+      case 'eq': {
+        const vals = coerceFilterCandidates(col, f.value!);
+        return vals.length > 1 ? { [col]: { $in: vals } } : { [col]: f.value };
+      }
+      case 'ne': {
+        const vals = coerceFilterCandidates(col, f.value!);
+        return vals.length > 1 ? { [col]: { $nin: vals } } : { [col]: { $ne: f.value } };
+      }
+      case 'lt': return cmp('$lt');
+      case 'le': return cmp('$lte');
+      case 'gt': return cmp('$gt');
+      case 'ge': return cmp('$gte');
       case 'contains': return { [col]: rex(escapeMongoRegex(f.value!)) };
       case 'not_contains': return { [col]: { $not: rex(escapeMongoRegex(f.value!)) } };
       case 'begin_with': return { [col]: rex('^' + escapeMongoRegex(f.value!)) };
@@ -118,10 +168,18 @@ export function browseFilterDoc(conds: BrowseFilter[], logic: 'and' | 'or', logi
       case 'is_not_null': return { [col]: { $ne: null } };
       case 'is_empty': return { [col]: '' };
       case 'is_not_empty': return { [col]: { $ne: '' } };
-      case 'between': return { [col]: { $gte: f.value, $lte: f.value2 } };
-      case 'not_between': return { $nor: [{ [col]: { $gte: f.value, $lte: f.value2 } }] };
-      case 'in': return { [col]: { $in: f.value!.split(',').map((s) => s.trim()).filter((s) => s !== '') } };
-      case 'not_in': return { [col]: { $nin: f.value!.split(',').map((s) => s.trim()).filter((s) => s !== '') } };
+      case 'between': return betweenClause();
+      case 'not_between': return { $nor: [betweenClause()] };
+      case 'in': {
+        const list = f.value!.split(',').map((s) => s.trim()).filter((s) => s !== '');
+        const expanded = list.flatMap((item) => coerceFilterCandidates(col, item));
+        return { [col]: { $in: expanded } };
+      }
+      case 'not_in': {
+        const list = f.value!.split(',').map((s) => s.trim()).filter((s) => s !== '');
+        const expanded = list.flatMap((item) => coerceFilterCandidates(col, item));
+        return { [col]: { $nin: expanded } };
+      }
       default: throw new Error(`未知筛选操作符: ${JSON.stringify(f.op)}`);
     }
   });
@@ -211,6 +269,8 @@ export async function createMongoAdapter(
       readPreference: 'primary',
       w: 'majority',
       family: 4,
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
     });
     try {
       await client.connect();
@@ -287,7 +347,7 @@ export async function createMongoAdapter(
       }
     },
 
-    async query(sql: string): Promise<QueryResult> {
+    async query(sql: string, _params?: unknown[], database?: string, queryOpts?: QueryExecOptions): Promise<QueryResult> {
       try {
         const cmd = parseCommandDoc(sql);
         assertNoWhere(cmd);
@@ -295,17 +355,19 @@ export async function createMongoAdapter(
         if (!READ_OPS.has(op)) {
           throw new Error(`MongoDB query 不支持操作 ${op}。读操作: ${[...READ_OPS].sort().join('/')}；写操作请走 execute`);
         }
+        const targetDb = dbOf(database);
+        const rowCap = Math.max(1, Math.min(queryOpts?.maxRows ?? ROWS_MAX, ROWS_MAX));
 
         switch (op) {
           case 'find': {
             const name = collOf(cmd, 'find');
-            const filter = isPlainObject(cmd.filter) ? cmd.filter : {};
+            const filter = isPlainObject(cmd.filter) ? (reviveEjson(cmd.filter) as Record<string, unknown>) : {};
             const sort = isPlainObject(cmd.sort) ? cmd.sort : { _id: 1 };
             const limitRaw = typeof cmd.limit === 'number' && cmd.limit > 0 ? Math.floor(cmd.limit) : 20;
             const limit = Math.min(limitRaw, FIND_MAX_LIMIT);
             const skip = typeof cmd.skip === 'number' && cmd.skip > 0 ? Math.floor(cmd.skip) : undefined;
             const projection = isPlainObject(cmd.projection) ? cmd.projection : undefined;
-            const cursor = db.collection(name).find(filter, {
+            const cursor = targetDb.collection(name).find(filter, {
               sort: sort as Record<string, 1 | -1>,
               limit,
               ...(skip !== undefined ? { skip } : {}),
@@ -325,22 +387,25 @@ export async function createMongoAdapter(
             }
             const name = typeof cmd.aggregate === 'string' ? cmd.aggregate : undefined;
             if (name === undefined) throw new Error('MongoDB aggregate 需要集合名：{"aggregate":"coll","pipeline":[...]}');
-            const docs = await db.collection(name).aggregate(stages as object[]).limit(ROWS_MAX).toArray();
-            return docsToResult(docs, docs.length >= ROWS_MAX);
+            const revivedStages = reviveEjson(stages) as object[];
+            const docs = await targetDb.collection(name).aggregate(revivedStages).limit(rowCap).toArray();
+            return docsToResult(docs, docs.length >= rowCap);
           }
           case 'count': {
             const name = collOf(cmd, 'count');
-            const n = await db.collection(name).countDocuments(isPlainObject(cmd.query) ? cmd.query : {});
+            const filter = isPlainObject(cmd.query) ? (reviveEjson(cmd.query) as Record<string, unknown>) : {};
+            const n = await targetDb.collection(name).countDocuments(filter);
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'countDocuments': {
             const name = collOf(cmd, 'countDocuments');
-            const n = await db.collection(name).countDocuments(isPlainObject(cmd.filter) ? cmd.filter : {});
+            const filter = isPlainObject(cmd.filter) ? (reviveEjson(cmd.filter) as Record<string, unknown>) : {};
+            const n = await targetDb.collection(name).countDocuments(filter);
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'estimatedDocumentCount': {
             const name = collOf(cmd, 'estimatedDocumentCount');
-            const n = await db.collection(name).estimatedDocumentCount();
+            const n = await targetDb.collection(name).estimatedDocumentCount();
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'distinct': {
@@ -348,27 +413,29 @@ export async function createMongoAdapter(
             if (typeof cmd.key !== 'string' || cmd.key === '') {
               throw new Error('MongoDB distinct 需要 key 字段名：{"distinct":"coll","key":"field","query":{}}');
             }
-            const vals = await db.collection(name).distinct(cmd.key, isPlainObject(cmd.query) ? cmd.query : {});
-            const rows = (vals as unknown[]).map((v) => [normalizeMongoCell(v)] as NormalizedCell[]);
-            return { columns: [cmd.key], rows, rowCount: rows.length, truncated: rows.length >= ROWS_MAX || undefined };
+            const filter = isPlainObject(cmd.query) ? (reviveEjson(cmd.query) as Record<string, unknown>) : {};
+            const vals = (await targetDb.collection(name).distinct(cmd.key, filter)) as unknown[];
+            const sliced = vals.slice(0, rowCap);
+            const rows = sliced.map((v) => [normalizeMongoCell(v)] as NormalizedCell[]);
+            return { columns: [cmd.key], rows, rowCount: rows.length, truncated: vals.length > rowCap || undefined };
           }
           case 'listCollections': {
-            const infos = await db.listCollections().toArray();
+            const infos = await targetDb.listCollections().toArray();
             const rows = infos.map((c) => [c.name, c.type ?? 'collection'] as NormalizedCell[]);
             return { columns: ['name', 'type'], rows, rowCount: rows.length };
           }
           case 'dbStats': {
-            const stats = await db.command({ dbStats: 1 });
+            const stats = await targetDb.command({ dbStats: 1 });
             return objectToResult(stats as Record<string, unknown>);
           }
           case 'collStats': {
             const name = collOf(cmd, 'collStats');
-            const stats = await db.command({ collStats: name });
+            const stats = await targetDb.command({ collStats: name });
             return objectToResult(stats as Record<string, unknown>);
           }
           case 'indexes': {
             const name = collOf(cmd, 'indexes');
-            const idxs = await db.collection(name).indexes();
+            const idxs = await targetDb.collection(name).indexes();
             const rows = idxs.map((ix) => [
               String(ix.name ?? ''),
               normalizeMongoCell(ix.key),
@@ -384,23 +451,37 @@ export async function createMongoAdapter(
       }
     },
 
-    async execute(statement: string): Promise<ExecResult> {
+    async execute(statement: string, _params?: unknown[], database?: string, execOpts?: QueryExecOptions): Promise<ExecResult> {
       requireRw('写操作(execute)');
       try {
         const cmd = parseCommandDoc(statement);
         assertNoWhere(cmd);
         const op = Object.keys(cmd)[0]!;
+        const confirmed = execOpts?.confirmed === true;
+        const targetDb = dbOf(database);
+
+        if (confirmed && op === 'dropDatabase') {
+          await targetDb.dropDatabase();
+          return { message: `已删除数据库 ${targetDb.databaseName}` };
+        }
+        if (confirmed && op === 'drop') {
+          const name = collOf(cmd, 'drop');
+          const dropped = await targetDb.dropCollection(name);
+          return dropped
+            ? { message: `已删除集合 ${name}` }
+            : { message: `集合 ${name} 不存在，未删除` };
+        }
         if (!WRITE_OPS.has(op)) {
           throw new Error(`MongoDB execute 不支持操作 ${op}。写操作: ${[...WRITE_OPS].sort().join('/')}`);
         }
         if (op === 'createCollection') {
           const name = collOf(cmd, 'createCollection');
-          await db.createCollection(name);
+          await targetDb.createCollection(name);
           return { message: `已创建集合 ${name}` };
         }
         if (op === 'dropCollection') {
           const name = collOf(cmd, 'dropCollection');
-          const dropped = await db.dropCollection(name);
+          const dropped = await targetDb.dropCollection(name);
           return dropped
             ? { message: `已删除集合 ${name}` }
             : { message: `集合 ${name} 不存在，未删除` };
@@ -410,7 +491,7 @@ export async function createMongoAdapter(
           if (typeof cmd.to !== 'string' || cmd.to === '') {
             throw new Error('MongoDB renameCollection 需要 to 目标名：{"renameCollection":"a","to":"b"}');
           }
-          await db.collection(from).rename(cmd.to);
+          await targetDb.collection(from).rename(cmd.to);
           return { message: `已将集合 ${from} 重命名为 ${cmd.to}` };
         }
         if (op === 'createIndex' || op === 'createIndexes') {
@@ -421,20 +502,20 @@ export async function createMongoAdapter(
               ? cmd.index
               : isPlainObject(cmd.indexes) ? [cmd.indexes] : Array.isArray(cmd.indexes) ? cmd.indexes : null;
           if (!specs) throw new Error('MongoDB createIndex 需要 index 规格对象或数组：{"createIndex":"coll","index":{"key":{"a":1},"name":"a_1"}}');
-          const created = await db.collection(name).createIndexes(specs as IndexDescription[]);
+          const created = await targetDb.collection(name).createIndexes(specs as IndexDescription[]);
           return { affectedRows: created.length, message: `已在集合 ${name} 创建索引（${created.length} 个）` };
         }
         if (op === 'dropIndex' || op === 'dropIndexes') {
           const name = collOf(cmd, op);
           const index = typeof cmd.index === 'string' ? cmd.index : undefined;
           if (index === undefined) throw new Error('MongoDB dropIndex 需要 index 名：{"dropIndex":"coll","index":"a_1"}');
-          await db.collection(name).dropIndex(index);
+          await targetDb.collection(name).dropIndex(index);
           return { message: `已删除集合 ${name} 的索引 ${index}` };
         }
 
         // ---- 文档级 DML ----
         const name = collOf(cmd, op);
-        const c = db.collection(name);
+        const c = targetDb.collection(name);
         switch (op) {
           case 'insertOne': {
             const doc = reviveEjson(requireObject(cmd.document, 'insertOne.document'));
@@ -646,7 +727,6 @@ function inferBsonType(v: unknown): string {
 /** Mongo Extended JSON（$oid/$date）→ BSON 原生类型：前端单元格写回以 JSON 表达 ObjectId/Date，
  * driver 不识别 EJSON 形态，须经此复活。最小集：仅 $oid/$date；其余键原样递归保留。
  * $oid 需 24 位十六进制，非法抛中文可读错误。 */
-const OID_HEX_RE = /^[0-9a-f]{24}$/i;
 export function reviveEjson(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(reviveEjson);
   if (!isPlainObject(v)) return v;
@@ -717,6 +797,8 @@ export async function openMongoRaw(conn: ResolvedConnection): Promise<MongoRaw> 
     readPreference: 'primary',
     w: 'majority',
     family: 4,
+    serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
   });
   try {
     await client.connect();

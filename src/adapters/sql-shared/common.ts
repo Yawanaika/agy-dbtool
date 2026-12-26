@@ -3,7 +3,10 @@
  */
 import type { NormalizedCell } from '../types.js';
 
-const MAX_JSON_LEN = 1000;
+export const MAX_JSON_LEN = 1000;
+export const MAX_CELL_STRING_LEN = 4000;
+export const DEFAULT_SQL_QUERY_MAX_ROWS = 500;
+export const DEFAULT_SQL_QUERY_TIMEOUT_MS = 30_000;
 
 export function assertIdent(name: string, label = '标识符'): string {
   if (
@@ -45,12 +48,19 @@ export function validPort(v: unknown, dflt: number, label: string): number {
   return n;
 }
 
-export function normalizeCell(v: unknown): NormalizedCell {
+function truncStr(s: string, maxLen: number): string {
+  return maxLen > 0 && s.length > maxLen ? `${s.slice(0, maxLen)}…[截断,共${s.length}字符]` : s;
+}
+
+export function normalizeCell(v: unknown, maxStringLen = MAX_CELL_STRING_LEN): NormalizedCell {
   if (v === null || v === undefined) return null;
   const t = typeof v;
-  if (t === 'string') return v as string;
-  if (t === 'number') return v as number;
-  if (t === 'boolean') return v ? 1 : 0;
+  if (t === 'string') return truncStr(v as string, maxStringLen);
+  if (t === 'number') {
+    const n = v as number;
+    return Number.isFinite(n) ? n : String(n);
+  }
+  if (t === 'boolean') return v as boolean;
   if (t === 'bigint') {
     const b = v as bigint;
     return b >= BigInt(Number.MIN_SAFE_INTEGER) && b <= BigInt(Number.MAX_SAFE_INTEGER)
@@ -61,11 +71,11 @@ export function normalizeCell(v: unknown): NormalizedCell {
   if (v instanceof Uint8Array) return `[BLOB ${v.byteLength} bytes]`;
   let s: string;
   try {
-    s = JSON.stringify(v) ?? String(v);
+    s = JSON.stringify(v, (_k, val) => (typeof val === 'bigint' ? val.toString() : val)) ?? String(v);
   } catch {
     s = String(v);
   }
-  return s.length > MAX_JSON_LEN ? s.slice(0, MAX_JSON_LEN) + '…[已截断]' : s;
+  return s.length > MAX_JSON_LEN ? `${s.slice(0, MAX_JSON_LEN)}…[已截断]` : s;
 }
 
 export async function humanize<T>(label: string, fn: () => Promise<T>): Promise<T> {

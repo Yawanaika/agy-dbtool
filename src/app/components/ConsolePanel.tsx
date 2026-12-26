@@ -1,10 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { format as formatSql } from 'sql-formatter';
 import {
   Check,
   Code2,
   Download,
   History,
+  MessageSquareShare,
   Play,
   Plus,
   RotateCcw,
@@ -21,6 +22,7 @@ import type {
   NeedConfirmPayload,
   QueryResult,
   SavedConsoleTab,
+  TableInfo,
 } from '../types';
 import { SqlEditor } from './SqlEditor';
 
@@ -35,27 +37,58 @@ interface TabRuntime {
   page: number;
 }
 
-const SQL_READ_HEADS = new Set(['select', 'with', 'show', 'describe', 'desc', 'explain', 'use', 'set', 'help', 'table', 'pragma']);
+/** 严格只读 SQL 起始关键字（与后端 guard 保持一致，不含 use / set） */
+const SQL_READ_HEADS = new Set(['select', 'with', 'show', 'describe', 'desc', 'explain', 'help', 'table', 'pragma']);
+
+/** 完整 Redis 读命令白名单（与后端 src/adapters/redis/index.ts READ_COMMANDS 对齐） */
+const REDIS_READ_COMMANDS = new Set([
+  'GET', 'MGET', 'EXISTS', 'TYPE', 'HGET', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN',
+  'LRANGE', 'LLEN', 'SMEMBERS', 'SCARD', 'SISMEMBER', 'ZRANGE', 'ZSCORE',
+  'ZCARD', 'ZRANK', 'XLEN', 'XRANGE', 'SCAN', 'DBSIZE', 'INFO', 'SELECT',
+  'TTL', 'PTTL', 'GETRANGE', 'STRLEN', 'OBJECT', 'MEMORY',
+]);
+
+const MONGO_READ_OPS = new Set([
+  'find', 'aggregate', 'count', 'countDocuments', 'estimatedDocumentCount',
+  'distinct', 'listCollections', 'dbStats', 'collStats', 'indexes',
+]);
+
+const SLOW_QUERY_MS = 500;
 
 function classifyClientOp(kind: ConnectionMeta['kind'] | undefined, stmt: string): 'query' | 'execute' {
   if (kind === 'redis') {
     const s = stmt.trim();
-    const head = (s.startsWith('[') ? (() => { try { return String(JSON.parse(s)[0] ?? ''); } catch { return ''; } })() : s.split(/\s+/)[0] ?? '').toUpperCase();
-    const readCmds = new Set(['GET', 'MGET', 'EXISTS', 'TYPE', 'HGET', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN', 'LRANGE', 'LLEN', 'SMEMBERS', 'SCARD', 'ZRANGE', 'ZCARD', 'SCAN', 'DBSIZE', 'INFO', 'TTL', 'PTTL']);
-    return readCmds.has(head) ? 'query' : 'execute';
+    const head = (
+      s.startsWith('[')
+        ? (() => {
+            try {
+              return String(JSON.parse(s)[0] ?? '');
+            } catch {
+              return '';
+            }
+          })()
+        : (s.split(/\s+/)[0] ?? '')
+    ).toUpperCase();
+    return REDIS_READ_COMMANDS.has(head) ? 'query' : 'execute';
   }
   if (kind === 'mongodb') {
     try {
       const key = Object.keys(JSON.parse(stmt))[0] ?? '';
-      const readOps = new Set(['find', 'aggregate', 'count', 'countDocuments', 'estimatedDocumentCount', 'distinct', 'listCollections', 'dbStats', 'collStats', 'indexes']);
-      return readOps.has(key) ? 'query' : 'execute';
+      return MONGO_READ_OPS.has(key) ? 'query' : 'execute';
     } catch {
       return 'execute';
     }
   }
-  const clean = stmt.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ').trim();
+  const clean = stmt
+    .replace(/\/\*(?!!)[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/#[^\n]*/g, ' ')
+    .trim();
   const m = /^[\s(]*([a-zA-Z_]+)/.exec(clean);
   const head = m?.[1]?.toLowerCase() ?? '';
+  if (head === 'pragma' && (/=/.test(clean) || /\(\s*[^)\s]/.test(clean))) {
+    return 'execute';
+  }
   return SQL_READ_HEADS.has(head) ? 'query' : 'execute';
 }
 
@@ -72,6 +105,7 @@ interface Props {
   savedActiveId?: string;
   initialSql?: string;
   initialConnId?: string;
+  canSendMessage?: boolean;
   onDangerConfirm: (payload: NeedConfirmPayload, retry: (challengeId: string) => Promise<void>) => void;
   onToast: (msg: string) => void;
 }
@@ -85,6 +119,7 @@ export const ConsolePanel: React.FC<Props> = ({
   savedActiveId,
   initialSql,
   initialConnId,
+  canSendMessage,
   onDangerConfirm,
   onToast,
 }) => {
@@ -108,11 +143,67 @@ export const ConsolePanel: React.FC<Props> = ({
   const [activeId, setActiveId] = useState<string>(() => savedActiveId || tabs[0]?.id || 'tab-1');
   const [runtime, setRuntime] = useState<Record<string, TabRuntime>>({});
   const [showHistory, setShowHistory] = useState(false);
+  const [schemaCache, setSchemaCache] = useState<Record<string, Record<string, string[]>>>({});
+  const appliedInitialRef = useRef<string>('');
 
   const activeTab = tabs.find((tb) => tb.id === activeId) ?? tabs[0]!;
   const activeRt: TabRuntime = runtime[activeTab.id] ?? { running: false, page: 0 };
   const activeConn = authConns.find((c) => c.id === activeTab.connId);
   const activeGrant = activeConn ? grantMap.get(activeConn.id) : undefined;
+
+  // Apply deep-linked initialSql / initialConnId when opened via open_db_console
+  useEffect(() => {
+    if (!initialSql && !initialConnId) return;
+    const sig = `${initialConnId ?? ''}::${initialSql ?? ''}`;
+    if (appliedInitialRef.current === sig) return;
+    appliedInitialRef.current = sig;
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.id === activeId
+          ? {
+              ...tb,
+              ...(initialConnId && grantMap.has(initialConnId) ? { connId: initialConnId } : {}),
+              ...(initialSql ? { sql: initialSql, mode: 'sql' as const } : {}),
+            }
+          : tb,
+      ),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSql, initialConnId]);
+
+  // Lazily fetch table names for CodeMirror SQL autocomplete
+  const schemaCacheKey =
+    activeConn && activeConn.kind !== 'redis' && activeConn.kind !== 'mongodb' && activeTab.mode === 'sql'
+      ? `${projectPath}::${activeConn.id}::${activeTab.database || ''}`
+      : '';
+
+  useEffect(() => {
+    if (!schemaCacheKey || !activeConn || schemaCache[schemaCacheKey]) return;
+    let cancelled = false;
+    void (async () => {
+      const dbArg =
+        activeConn.kind === 'postgresql' && activeTab.database && !activeTab.database.includes('.')
+          ? `${activeTab.database}.public`
+          : activeTab.database || undefined;
+      const res = await bridge.callTool<TableInfo[]>('app_browse', {
+        op: 'tables',
+        projectPath,
+        connId: activeConn.id,
+        database: dbArg,
+      });
+      if (cancelled || !res.ok || !res.data) return;
+      const map: Record<string, string[]> = {};
+      for (const tb of res.data) {
+        map[tb.name] = [];
+      }
+      setSchemaCache((prev) => ({ ...prev, [schemaCacheKey]: map }));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [schemaCacheKey, activeConn, activeTab.database, projectPath, schemaCache]);
+
+  const editorSchema = schemaCacheKey ? schemaCache[schemaCacheKey] : undefined;
 
   // Persist tabs lazily to server ui-state.json
   useEffect(() => {
@@ -148,8 +239,19 @@ export const ConsolePanel: React.FC<Props> = ({
     setActiveId(id);
   };
 
-  const closeTab = (id: string) => {
+  const closeTab = async (id: string) => {
     if (tabs.length <= 1) return;
+    const txToken = runtime[id]?.txToken;
+    if (txToken) {
+      await bridge.callTool('app_console', { op: 'tx_rollback', sessionToken: txToken });
+      onToast(t(locale, 'txTabCloseNotice'));
+    }
+    setRuntime((prev) => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
     setTabs((prev) => {
       const next = prev.filter((tb) => tb.id !== id);
       if (activeId === id) setActiveId(next[next.length - 1]!.id);
@@ -165,6 +267,28 @@ export const ConsolePanel: React.FC<Props> = ({
       updateTab(activeTab.id, { sql: formatSql(activeTab.sql, { language: lang }) });
     } catch {
       onToast(locale === 'zh' ? '格式化失败，已保留原语句' : 'Format failed, kept original SQL');
+    }
+  };
+
+  const sendDiagnoseToAi = async () => {
+    const lines = [
+      locale === 'zh'
+        ? '请帮我诊断下面这条在 AGY DB Tool 控制台执行的数据库语句：'
+        : 'Please diagnose this database statement executed in AGY DB Tool console:',
+      `- Connection: \`${activeTab.connId}\` (${activeConn?.kind ?? 'unknown'})`,
+      ...(activeTab.database ? [`- Database: \`${activeTab.database}\``] : []),
+      `- Mode: ${activeTab.mode}`,
+      ...(activeRt.durationMs !== undefined ? [`- Duration: ${activeRt.durationMs}ms`] : []),
+      ...(activeRt.error ? [`- Error: ${activeRt.error}`] : []),
+      '```sql',
+      activeTab.sql.trim(),
+      '```',
+    ];
+    const ok = await bridge.sendChatMessage(lines.join('\n'));
+    if (ok) {
+      onToast(t(locale, 'sentToAi'));
+    } else {
+      onToast(locale === 'zh' ? '宿主暂不支持直接发送消息' : 'Host does not support sending messages');
     }
   };
 
@@ -199,7 +323,7 @@ export const ConsolePanel: React.FC<Props> = ({
     } else {
       const op = classifyClientOp(activeConn?.kind, text);
       if (op === 'execute' && activeGrant === 'ro') {
-        updateRt(tabId, { running: false, error: 'READ_ONLY: ro 授权下禁止执行写语句' });
+        updateRt(tabId, { running: false, error: 'READ_ONLY: ro 授权下禁止执行写语句或修改会话状态' });
         return;
       }
       res = await bridge.callTool('app_console', {
@@ -235,7 +359,11 @@ export const ConsolePanel: React.FC<Props> = ({
     updateTab(tabId, { history: [...activeTab.history.slice(-49), histEntry] });
 
     if (!res.ok) {
-      updateRt(tabId, { running: false, durationMs, error: `${res.code ? `[${res.code}] ` : ''}${res.error ?? 'Execution failed'}` });
+      updateRt(tabId, {
+        running: false,
+        durationMs,
+        error: `${res.code ? `[${res.code}] ` : ''}${res.error ?? 'Execution failed'}`,
+      });
       return;
     }
     const payload = res.data;
@@ -245,9 +373,11 @@ export const ConsolePanel: React.FC<Props> = ({
       page: 0,
       sortCol: undefined,
       sortDir: undefined,
-      result: isQueryResult(payload) || (payload && typeof payload === 'object' && 'message' in (payload as Record<string, unknown>))
-        ? (payload as QueryResult | ExecResult)
-        : { raw: payload },
+      result:
+        isQueryResult(payload) ||
+        (payload && typeof payload === 'object' && 'message' in (payload as Record<string, unknown>))
+          ? (payload as QueryResult | ExecResult)
+          : { raw: payload },
     });
   };
 
@@ -331,6 +461,7 @@ export const ConsolePanel: React.FC<Props> = ({
     activeGrant === 'rw' &&
     activeTab.mode === 'sql' &&
     (activeConn?.kind === 'mysql' || activeConn?.kind === 'postgresql');
+  const isSlowQuery = activeRt.durationMs !== undefined && activeRt.durationMs >= SLOW_QUERY_MS;
 
   return (
     <div className="main-pane">
@@ -351,7 +482,7 @@ export const ConsolePanel: React.FC<Props> = ({
                 style={{ color: 'var(--text-secondary)' }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  closeTab(tb.id);
+                  void closeTab(tb.id);
                 }}
               >
                 <X size={11} />
@@ -396,6 +527,8 @@ export const ConsolePanel: React.FC<Props> = ({
             </button>
             <button
               className={activeTab.mode === 'script' ? 'active' : ''}
+              disabled={!!activeRt.txToken}
+              title={activeRt.txToken ? (locale === 'zh' ? '请先提交或回滚当前事务' : 'Commit or rollback active TX first') : undefined}
               onClick={() => updateTab(activeTab.id, { mode: 'script' })}
             >
               {t(locale, 'modeScript')}
@@ -442,7 +575,9 @@ export const ConsolePanel: React.FC<Props> = ({
         <SqlEditor
           value={activeTab.sql}
           onChange={(sql) => updateTab(activeTab.id, { sql })}
-          kind={activeTab.mode === 'sql' ? activeConn?.kind : undefined}
+          kind={activeConn?.kind}
+          mode={activeTab.mode}
+          schema={editorSchema}
           placeholder={
             activeTab.mode === 'script'
               ? 'return (await db.query("SELECT 1")).rows;'
@@ -459,7 +594,15 @@ export const ConsolePanel: React.FC<Props> = ({
 
       {/* History drawer (optional) */}
       {showHistory && (
-        <div style={{ maxHeight: 140, overflow: 'auto', borderTop: '1px solid var(--border-primary)', background: 'var(--bg-secondary)', padding: '6px 10px' }}>
+        <div
+          style={{
+            maxHeight: 140,
+            overflow: 'auto',
+            borderTop: '1px solid var(--border-primary)',
+            background: 'var(--bg-secondary)',
+            padding: '6px 10px',
+          }}
+        >
           {activeTab.history.length === 0 ? (
             <div className="muted">No history yet</div>
           ) : (
@@ -473,7 +616,9 @@ export const ConsolePanel: React.FC<Props> = ({
                   onClick={() => updateTab(activeTab.id, { sql: h.sql })}
                 >
                   <span className={`badge ${h.ok ? 'badge-success' : 'badge-danger'}`}>{h.ok ? 'OK' : 'ERR'}</span>
-                  <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>{h.sql}</span>
+                  <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', flex: 1 }}>
+                    {h.sql}
+                  </span>
                   {h.durationMs !== undefined && <span className="muted">{h.durationMs}ms</span>}
                 </div>
               ))
@@ -484,8 +629,25 @@ export const ConsolePanel: React.FC<Props> = ({
       {/* Results area */}
       <div className="main-pane" style={{ borderTop: '1px solid var(--border-primary)' }}>
         {activeRt.error && (
-          <div style={{ padding: '8px 10px', background: 'var(--bg-danger)', color: 'var(--text-danger)', fontFamily: 'var(--font-mono)', fontSize: 12 }}>
-            {activeRt.error}
+          <div
+            style={{
+              padding: '8px 10px',
+              background: 'var(--bg-danger)',
+              color: 'var(--text-danger)',
+              fontFamily: 'var(--font-mono)',
+              fontSize: 12,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <span style={{ flex: 1, wordBreak: 'break-word' }}>{activeRt.error}</span>
+            {canSendMessage && (
+              <button className="btn btn-sm" onClick={() => void sendDiagnoseToAi()}>
+                <MessageSquareShare size={12} /> {t(locale, 'sendToAi')}
+              </button>
+            )}
           </div>
         )}
         {isQueryResult(activeRt.result) ? (
@@ -494,9 +656,15 @@ export const ConsolePanel: React.FC<Props> = ({
               <span className="muted">
                 {activeRt.result.rowCount} {t(locale, 'rows')}
                 {activeRt.durationMs !== undefined ? ` · ${activeRt.durationMs}ms` : ''}
+                {isSlowQuery ? ' (slow)' : ''}
                 {activeRt.result.truncated ? ' (truncated)' : ''}
               </span>
               <div className="row-flex">
+                {canSendMessage && isSlowQuery && (
+                  <button className="btn btn-sm" onClick={() => void sendDiagnoseToAi()}>
+                    <MessageSquareShare size={11} /> {t(locale, 'sendToAi')}
+                  </button>
+                )}
                 <button className="btn btn-sm" onClick={() => void exportData('csv')}>
                   <Download size={11} /> {t(locale, 'exportCsv')}
                 </button>
@@ -543,7 +711,10 @@ export const ConsolePanel: React.FC<Props> = ({
               </table>
             </div>
             {sortedRows.length > pageSize && (
-              <div className="project-bar" style={{ justifyContent: 'flex-end', borderTop: '1px solid var(--border-secondary)', borderBottom: 'none' }}>
+              <div
+                className="project-bar"
+                style={{ justifyContent: 'flex-end', borderTop: '1px solid var(--border-secondary)', borderBottom: 'none' }}
+              >
                 <button
                   className="btn btn-sm"
                   disabled={activeRt.page === 0}
@@ -572,7 +743,11 @@ export const ConsolePanel: React.FC<Props> = ({
           </div>
         ) : (
           <div className="panel-scroll muted">
-            {activeRt.running ? 'Running…' : locale === 'zh' ? '结果将在此处显示（Cmd/Ctrl+Enter 执行）' : 'Query results appear here (Cmd/Ctrl+Enter to run)'}
+            {activeRt.running
+              ? 'Running…'
+              : locale === 'zh'
+                ? '结果将在此处显示（Cmd/Ctrl+Enter 执行）'
+                : 'Query results appear here (Cmd/Ctrl+Enter to run)'}
           </div>
         )}
       </div>

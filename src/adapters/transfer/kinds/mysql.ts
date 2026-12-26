@@ -111,7 +111,11 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
     return (Array.isArray(rows) ? rows : []) as RowDataPacket[];
   };
 
+  const describeCache = new Map<string, TransferTable>();
+
   const describe = async (table: string): Promise<TransferTable> => {
+    const cached = describeCache.get(table);
+    if (cached) return cached;
     const db = defaultDb();
     const tbl = assertIdent(table, '表名');
     const rows = await queryRows(
@@ -142,7 +146,9 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
         comment: r.COLUMN_COMMENT != null && r.COLUMN_COMMENT !== '' ? String(r.COLUMN_COMMENT) : undefined,
       };
     });
-    return { name: tbl, columns };
+    const resTable: TransferTable = { name: tbl, columns };
+    describeCache.set(table, resTable);
+    return resTable;
   };
 
   return {

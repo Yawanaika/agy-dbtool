@@ -1,9 +1,9 @@
 import React, { useEffect, useRef } from 'react';
-import { EditorState, Prec } from '@codemirror/state';
+import { Compartment, EditorState, Prec } from '@codemirror/state';
 import { EditorView, keymap, placeholder as cmPlaceholder } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
 import { sql, MySQL, PostgreSQL, SQLite } from '@codemirror/lang-sql';
-import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
+import { HighlightStyle, defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { autocompletion } from '@codemirror/autocomplete';
 import type { DbKind } from '../types';
 
@@ -11,11 +11,37 @@ interface Props {
   value: string;
   onChange: (next: string) => void;
   kind?: DbKind;
+  mode?: 'sql' | 'script';
   schema?: Record<string, string[]>;
   placeholder?: string;
   onRunAll?: () => void;
   onRunSelection?: (selected: string) => void;
 }
+
+const LIGHT_HEX_TO_CSS_VAR: Record<string, string> = {
+  '#404740': 'var(--syn-meta)',
+  '#708': 'var(--syn-keyword)',
+  '#219': 'var(--syn-atom)',
+  '#164': 'var(--syn-literal)',
+  '#a11': 'var(--syn-string)',
+  '#e40': 'var(--syn-escape)',
+  '#00f': 'var(--syn-var)',
+  '#30a': 'var(--syn-local)',
+  '#085': 'var(--syn-type)',
+  '#167': 'var(--syn-class)',
+  '#256': 'var(--syn-macro)',
+  '#00c': 'var(--syn-prop)',
+  '#940': 'var(--syn-comment)',
+  '#f00': 'var(--syn-invalid)',
+};
+
+// Re-map defaultHighlightStyle tags to CSS custom properties so light/dark host themes stay legible with zero extra deps
+const adaptiveHighlightStyle = HighlightStyle.define(
+  defaultHighlightStyle.specs.map((spec) => {
+    const mapped = typeof spec.color === 'string' ? LIGHT_HEX_TO_CSS_VAR[spec.color] : undefined;
+    return mapped ? { ...spec, color: mapped } : spec;
+  }),
+);
 
 function dialectFor(kind?: DbKind) {
   if (kind === 'mysql') return MySQL;
@@ -23,10 +49,20 @@ function dialectFor(kind?: DbKind) {
   return SQLite;
 }
 
+function buildLanguageExtensions(
+  mode: 'sql' | 'script' | undefined,
+  kind: DbKind | undefined,
+  schema: Record<string, string[]> | undefined,
+) {
+  const useSql = mode !== 'script' && kind !== 'redis' && kind !== 'mongodb';
+  return useSql ? [sql({ dialect: dialectFor(kind), schema }), autocompletion()] : [];
+}
+
 export const SqlEditor: React.FC<Props> = ({
   value,
   onChange,
   kind,
+  mode,
   schema,
   placeholder,
   onRunAll,
@@ -34,6 +70,8 @@ export const SqlEditor: React.FC<Props> = ({
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const langCompRef = useRef<Compartment>(new Compartment());
+  const placeholderCompRef = useRef<Compartment>(new Compartment());
   const callbacksRef = useRef({ onChange, onRunAll, onRunSelection });
   callbacksRef.current = { onChange, onRunAll, onRunSelection };
 
@@ -86,12 +124,19 @@ export const SqlEditor: React.FC<Props> = ({
       '.cm-activeLine': {
         backgroundColor: 'color-mix(in srgb, var(--bg-info) 25%, transparent)',
       },
+      '.cm-tooltip.cm-tooltip-autocomplete': {
+        backgroundColor: 'var(--bg-secondary)',
+        border: '1px solid var(--border-primary)',
+        color: 'var(--text-primary)',
+      },
+      '.cm-tooltip-autocomplete ul li[aria-selected]': {
+        backgroundColor: 'var(--bg-info)',
+        color: 'var(--text-info)',
+      },
       '&.cm-focused': {
         outline: 'none',
       },
     });
-
-    const isSql = kind !== 'redis' && kind !== 'mongodb';
 
     const state = EditorState.create({
       doc: value,
@@ -99,9 +144,9 @@ export const SqlEditor: React.FC<Props> = ({
         runKeymap,
         history(),
         keymap.of([...defaultKeymap, ...historyKeymap]),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
-        ...(isSql ? [sql({ dialect: dialectFor(kind), schema }), autocompletion()] : []),
-        ...(placeholder ? [cmPlaceholder(placeholder)] : []),
+        syntaxHighlighting(adaptiveHighlightStyle),
+        langCompRef.current.of(buildLanguageExtensions(mode, kind, schema)),
+        placeholderCompRef.current.of(placeholder ? cmPlaceholder(placeholder) : []),
         theme,
         EditorView.lineWrapping,
         EditorView.updateListener.of((u) => {
@@ -118,8 +163,25 @@ export const SqlEditor: React.FC<Props> = ({
       view.destroy();
       viewRef.current = null;
     };
-    // Re-init editor when dialect/schema changes
-  }, [kind, schema, placeholder]);
+    // Mount EditorView once; dynamic dialect/mode/schema/placeholder updates use Compartment.reconfigure
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: langCompRef.current.reconfigure(buildLanguageExtensions(mode, kind, schema)),
+    });
+  }, [kind, mode, schema]);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: placeholderCompRef.current.reconfigure(placeholder ? cmPlaceholder(placeholder) : []),
+    });
+  }, [placeholder]);
 
   useEffect(() => {
     const view = viewRef.current;

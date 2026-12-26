@@ -18,6 +18,7 @@ import type {
   ColumnInfo,
   DatabaseAdapter,
   ExecResult,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -27,6 +28,8 @@ import {
   assertIdent,
   clampLimit,
   clampOffset,
+  DEFAULT_SQL_QUERY_MAX_ROWS,
+  DEFAULT_SQL_QUERY_TIMEOUT_MS,
   escapeLikePattern,
   humanize,
   normalizeCell,
@@ -35,9 +38,40 @@ import {
 } from '../sql-shared/common.js';
 import { bareLikeDialect, buildFilterWhereSql, parseBrowseFilters } from '../sql-shared/filters.js';
 import type { TxHandle } from '../sql-shared/pg-like.js';
+import { sqlHead } from '../../guard/index.js';
 
-/** ro 模式下 query 允许的读语句首词白名单 */
-const RO_READ_PREFIX = /^(select|show|desc|describe|explain|use|help|table)\b/i;
+/** ro 模式下 query 允许的读语句首词白名单（支持 CTE WITH，禁用 USE 防止污染连接池） */
+const MYSQL_RO_READ_HEADS: ReadonlySet<string> = new Set([
+  'select',
+  'with',
+  'show',
+  'desc',
+  'describe',
+  'explain',
+  'help',
+  'table',
+]);
+
+const MAX_DB_POOLS = 16;
+
+function resolveMysqlSsl(conn: ResolvedConnection, urlSsl?: string | null): mysql.SslOptions | undefined {
+  const f = conn.fields;
+  const explicitReject =
+    typeof f?.sslRejectUnauthorized === 'boolean'
+      ? f.sslRejectUnauthorized
+      : typeof f?.rejectUnauthorized === 'boolean'
+        ? f.rejectUnauthorized
+        : undefined;
+  const mode = (urlSsl ?? '').toLowerCase();
+  if (mode === 'false' || mode === 'disable') return undefined;
+  if (mode === 'verify-full' || mode === 'verify-ca' || mode === 'verify_identity') {
+    return { rejectUnauthorized: explicitReject ?? true };
+  }
+  if (conn.ssl || mode === 'true' || mode === 'require' || mode === 'preferred') {
+    return { rejectUnauthorized: explicitReject ?? false };
+  }
+  return undefined;
+}
 
 // 【历史教训，勿回退】'connection' 钩子里 SET 的失败处理只能走回调参数吞掉，
 // 不得给返回的 Query 命令挂 error 监听防 uncaughtException——
@@ -70,10 +104,16 @@ function connOptions(conn: ResolvedConnection): mysql.PoolOptions {
     } catch {
       throw new Error('mysql 连接 URL 的用户名或密码 percent 编码非法（如含未编码的 %），请 URL 编码后重试');
     }
-    const db = u.pathname.replace(/^\//, '');
-    if (db) base.database = db;
-    const ssl = u.searchParams.get('ssl');
-    if (conn.ssl || ssl === 'true' || ssl === 'require') base.ssl = { rejectUnauthorized: false };
+    const rawDb = u.pathname.replace(/^\//, '');
+    if (rawDb) {
+      try {
+        base.database = decodeURIComponent(rawDb);
+      } catch {
+        throw new Error('mysql 连接 URL 的库名 percent 编码非法，请 URL 编码后重试');
+      }
+    }
+    const sslOpts = resolveMysqlSsl(conn, u.searchParams.get('ssl') ?? u.searchParams.get('ssl-mode'));
+    if (sslOpts) base.ssl = sslOpts;
   } else if (conn.fields) {
     const f = conn.fields;
     base.host = String(f.host ?? '127.0.0.1');
@@ -82,7 +122,8 @@ function connOptions(conn: ResolvedConnection): mysql.PoolOptions {
     base.user = String(f.user ?? f.username ?? 'root');
     if (f.password != null) base.password = String(f.password);
     if (f.database != null) base.database = String(f.database);
-    if (conn.ssl) base.ssl = { rejectUnauthorized: false };
+    const sslOpts = resolveMysqlSsl(conn, null);
+    if (sslOpts) base.ssl = sslOpts;
   } else {
     throw new Error('mysql 连接缺少 url 或 fields 配置');
   }
@@ -130,12 +171,22 @@ export async function createMysqlAdapter(
   const poolFor = (db: string): mysql.Pool => {
     assertOpen();
     if (db === mainDb) return pool;
-    let p = dbPools.get(db);
-    if (!p) {
-      p = Driver.createPool({ ...baseOpts, database: db });
-      dbPools.set(db, p);
-      attachReadOnly(p);
+    const cached = dbPools.get(db);
+    if (cached) {
+      dbPools.delete(db);
+      dbPools.set(db, cached);
+      return cached;
     }
+    while (dbPools.size >= MAX_DB_POOLS) {
+      const oldestKey = dbPools.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestPool = dbPools.get(oldestKey);
+      dbPools.delete(oldestKey);
+      void oldestPool?.end().catch(() => {});
+    }
+    const p = Driver.createPool({ ...baseOpts, database: db });
+    dbPools.set(db, p);
+    attachReadOnly(p);
     return p;
   };
 
@@ -144,12 +195,15 @@ export async function createMysqlAdapter(
   // PoolConnection 与 Pool 的联合会让 mysql2 的 query/execute 重载解析失败，收窄为 Pool 视图
   const runner = (): Pool => (txConn ?? pool) as unknown as Pool;
 
-  function toQueryResult(rows: RowDataPacket[], fields: FieldPacket[]): QueryResult {
+  function toQueryResult(rows: RowDataPacket[], fields: FieldPacket[], maxRows?: number): QueryResult {
     const columns = fields.map((f) => String(f.name));
+    const truncated = maxRows !== undefined && maxRows > 0 && rows.length > maxRows;
+    const slice = truncated ? rows.slice(0, maxRows) : rows;
     return {
       columns,
-      rows: rows.map((r) => columns.map((c) => normalizeCell(r[c]))),
-      rowCount: rows.length,
+      rows: slice.map((r) => columns.map((c) => normalizeCell(r[c]))),
+      rowCount: slice.length,
+      ...(truncated ? { truncated: true } : {}),
     };
   }
 
@@ -210,9 +264,9 @@ export async function createMysqlAdapter(
   const defaultDb = (): string => {
     let db = conn.fields?.database != null ? String(conn.fields.database) : '';
     if (!db && conn.url) {
-      // URL 配置：默认库取 pathname 首段（与 connOptions 的解析一致）
+      // URL 配置：默认库取 pathname 首段并 percent 解码（与 connOptions 的解析一致）
       const p = new URL(conn.url).pathname.slice(1);
-      if (p) db = p;
+      if (p) db = decodeURIComponent(p);
     }
     if (!db) throw new Error('未指定数据库：请传入 database 参数或配置默认库');
     // fields/URL 提供的库名统一过标识符校验（防注入）
@@ -230,26 +284,32 @@ export async function createMysqlAdapter(
         return { ok: true, serverInfo: `MySQL ${String(rows[0]?.v ?? '')}` };
       }),
 
-    query: (sql, params, database) =>
+    query: (sql, params, database, queryOpts?: QueryExecOptions) =>
       humanize('mysql 查询失败', async () => {
-        if (readOnly && !RO_READ_PREFIX.test(sql.trimStart())) {
+        const head = sqlHead(sql);
+        if (readOnly && !MYSQL_RO_READ_HEADS.has(head)) {
           throw new Error(
-            'DRIVER_ERROR: 只读(ro)模式下 query 仅允许读语句（select/show/desc/describe/explain/use/help/table），写操作请使用可写连接',
+            'DRIVER_ERROR: 只读(ro)模式下 query 仅允许读语句（select/with/show/desc/describe/explain/help/table），写操作请使用可写连接',
           );
         }
         // 跨库请求路由到该库自己的池（白名单校验在前，拒绝发生在建池之前；
         // 缺省判断用 != null：空串等非法值必须进 assertIdent 被拒，不能落回主池）
         const target = database != null ? poolFor(assertIdent(database, '库名')) : runner();
-        const [rows, fields] = await target.query(sql, params ?? []);
+        const timeout = queryOpts?.timeoutMs ?? DEFAULT_SQL_QUERY_TIMEOUT_MS;
+        const [rows, fields] = await target.query({ sql, timeout }, params ?? []);
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
-        return toQueryResult(rows as RowDataPacket[], fields);
+        const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
+        return toQueryResult(rows as RowDataPacket[], fields, maxRows);
       }),
 
     execute: (statement, params, database) =>
       humanize('mysql 执行失败', async (): Promise<ExecResult> => {
-        // mysql2 的 ExecuteValues 不接受 unknown[]，此处值均为绑定参数（string|number|null）
         const target = database != null ? poolFor(assertIdent(database, '库名')) : runner();
-        const [result] = await target.execute(statement, (params ?? []) as never[]);
+        // 无参数时走文本协议 query()，避免 CREATE/ALTER/DROP 等 DDL 触发 ER_UNSUPPORTED_PS
+        const hasParams = Array.isArray(params) && params.length > 0;
+        const [result] = hasParams
+          ? await target.execute(statement, params as never[])
+          : await target.query(statement);
         const header = (Array.isArray(result) ? result[0] : result) as
           | ResultSetHeader
           | undefined;
@@ -417,7 +477,18 @@ export async function createMysqlAdapter(
       humanize('mysql 关闭连接', async () => {
         if (closed) return; // 幂等：重复 close 为 no-op
         closed = true;
-        await Promise.all([pool.end(), ...[...dbPools.values()].map((p) => p.end())]);
+        if (txConn) {
+          const c = txConn;
+          txConn = null;
+          try {
+            await c.rollback().catch(() => {});
+          } finally {
+            c.release();
+          }
+        }
+        const extraPools = [...dbPools.values()];
+        dbPools.clear();
+        await Promise.all([pool.end(), ...extraPools.map((p) => p.end())]);
       }),
   };
 }

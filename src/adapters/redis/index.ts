@@ -17,6 +17,7 @@ import type {
   DatabaseAdapter,
   ExecResult,
   NormalizedCell,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -128,7 +129,9 @@ export function buildUrl(fields: Record<string, unknown> | undefined, ssl?: bool
   const host = typeof fields?.host === 'string' && fields.host !== '' ? fields.host : '127.0.0.1';
   const port = validPort(fields?.port, 6379, 'redis');
   const user = typeof fields?.user === 'string' && fields.user !== '' ? encodeURIComponent(fields.user) : '';
-  const pass = typeof fields?.password === 'string' ? `:${encodeURIComponent(fields.password)}@` : '';
+  const hasPass = typeof fields?.password === 'string' && fields.password !== '';
+  const pass = hasPass ? `:${encodeURIComponent(fields.password as string)}` : '';
+  const auth = user !== '' || hasPass ? `${user}${pass}@` : '';
   const rawDb = fields?.database;
   let dbPath = '';
   if (rawDb !== undefined && rawDb !== null && rawDb !== '') {
@@ -139,7 +142,7 @@ export function buildUrl(fields: Record<string, unknown> | undefined, ssl?: bool
     if (n !== 0) dbPath = `/${n}`;
   }
   const scheme = ssl || connSsl(fields) ? 'rediss' : 'redis';
-  return `${scheme}://${user}${pass}${host}:${port}${dbPath}`;
+  return `${scheme}://${auth}${host}:${port}${dbPath}`;
 }
 
 function connSsl(fields: Record<string, unknown> | undefined): boolean {
@@ -160,15 +163,21 @@ export async function createRedisAdapter(
   let client: RedisClientType;
   if (opts?.client) {
     client = opts.client as RedisClientType;
+    if (typeof (client as unknown as { on?: unknown }).on === 'function') {
+      (client as unknown as { on: (ev: string, cb: (err: unknown) => void) => void }).on('error', () => {});
+    }
   } else {
     const url = conn.url ?? buildUrl(conn.fields, conn.ssl);
     client = createClient({
       url,
       socket: {
         connectTimeout: 5000,
-        reconnectStrategy: (retries: number) => Math.min(retries * 50, 2000),
+        reconnectStrategy: (retries: number) =>
+          retries >= 5 ? new Error('Redis 重连次数超限（5次）') : Math.min(retries * 100, 1000),
       },
     }) as unknown as RedisClientType;
+    // 防止网络闪断触发未捕获 EventEmitter 'error' 事件崩溃进程
+    client.on('error', () => {});
     try {
       await client.connect();
     } catch (e) {
@@ -186,11 +195,19 @@ export async function createRedisAdapter(
     }
   }
 
-  /** 统一入口：解析并校验命令白名单 */
-  function parseAndCheck(input: string, whitelist: ReadonlySet<string>, action: string): string[] {
+  /** 统一入口：解析并校验命令白名单（已通过服务层确认的高危命令在 confirmed=true 时放行） */
+  function parseAndCheck(
+    input: string,
+    whitelist: ReadonlySet<string>,
+    action: string,
+    confirmed = false,
+  ): string[] {
     const args = parseRedisCommand(input);
     const cmd = (args[0] ?? '').toUpperCase();
     if (DANGEROUS_COMMANDS.has(cmd)) {
+      if (confirmed) {
+        return args;
+      }
       throw new Error(`Redis 命令 ${cmd} 属于危险命令（KEYS/FLUSHALL/CONFIG 等），已被本工具禁用或需服务层确认`);
     }
     if (!whitelist.has(cmd)) {
@@ -228,11 +245,27 @@ export async function createRedisAdapter(
       }
     },
 
-    async query(sql: string): Promise<QueryResult> {
+    async query(sql: string, _params?: unknown[], _database?: string, queryOpts?: QueryExecOptions): Promise<QueryResult> {
       try {
-        const args = parseAndCheck(sql, READ_COMMANDS, 'query');
+        const confirmed = queryOpts?.confirmed === true;
+        const args = parseAndCheck(sql, READ_COMMANDS, 'query', confirmed);
         const cmd = args[0]!.toUpperCase();
         const rest = args.slice(1);
+        const rowCap = Math.max(1, Math.min(queryOpts?.maxRows ?? READ_CLAMP, READ_CLAMP));
+
+        if (confirmed && DANGEROUS_COMMANDS.has(cmd)) {
+          const reply = await client.sendCommand(args);
+          if (Array.isArray(reply)) {
+            const sliced = reply.slice(0, rowCap).map((v) => [cell(v)] as NormalizedCell[]);
+            return {
+              columns: ['value'],
+              rows: sliced,
+              rowCount: sliced.length,
+              truncated: reply.length > rowCap || undefined,
+            };
+          }
+          return { columns: ['result'], rows: [[cell(reply)]], rowCount: 1 };
+        }
 
         // SCAN：scanIterator 实现，禁用 KEYS；透传用户 MATCH/COUNT，行数仍 clamp 200
         if (cmd === 'SCAN') {
@@ -363,28 +396,34 @@ export async function createRedisAdapter(
             const withScores = rest.slice(3).some((a) => a.toUpperCase() === 'WITHSCORES');
             if (withScores) {
               const pairs = await client.zRangeWithScores(key, rest[1] ?? '0', rest[2] ?? '-1');
-              const rows = pairs.map((m) => [cell(m.value), cell(m.score)] as NormalizedCell[]);
-              return { columns: ['member', 'score'], rows, rowCount: rows.length };
+              const rows = pairs.slice(0, rowCap).map((m) => [cell(m.value), cell(m.score)] as NormalizedCell[]);
+              return { columns: ['member', 'score'], rows, rowCount: rows.length, truncated: pairs.length > rowCap || undefined };
             }
             const vals = await client.zRange(key, rest[1] ?? '0', rest[2] ?? '-1');
-            const rows = vals.map((v) => [cell(v)] as NormalizedCell[]);
-            return { columns: ['member'], rows, rowCount: rows.length };
+            const rows = vals.slice(0, rowCap).map((v) => [cell(v)] as NormalizedCell[]);
+            return { columns: ['member'], rows, rowCount: rows.length, truncated: vals.length > rowCap || undefined };
           }
           case 'XRANGE': {
             const countIdx = rest.findIndex((a, i) => i > 0 && a.toUpperCase() === 'COUNT');
+            const requestedCount = countIdx > 0 ? Number(rest[countIdx + 1] ?? 20) : rowCap + 1;
+            const effectiveCount = Number.isInteger(requestedCount) && requestedCount > 0
+              ? Math.min(requestedCount, rowCap + 1)
+              : rowCap + 1;
             const entries = await client.xRange(
               key,
               rest[1] ?? '-',
               rest[2] ?? '+',
-              countIdx > 0 ? { COUNT: Number(rest[countIdx + 1] ?? 20) } : undefined,
+              { COUNT: effectiveCount },
             );
-            const rows: NormalizedCell[][] = [];
+            const allRows: NormalizedCell[][] = [];
             for (const entry of entries ?? []) {
               const fields = Object.entries(entry.message ?? {});
-              if (fields.length === 0) rows.push([cell(entry.id), null, null]);
-              for (const [f, v] of fields) rows.push([cell(entry.id), cell(f), cell(v)]);
+              if (fields.length === 0) allRows.push([cell(entry.id), null, null]);
+              for (const [f, v] of fields) allRows.push([cell(entry.id), cell(f), cell(v)]);
             }
-            return { columns: ['id', 'field', 'value'], rows, rowCount: rows.length };
+            const rows = allRows.slice(0, rowCap);
+            const truncated = allRows.length > rowCap || (entries?.length ?? 0) > rowCap;
+            return { columns: ['id', 'field', 'value'], rows, rowCount: rows.length, truncated: truncated || undefined };
           }
           default:
             throw new Error(`Redis query 暂未实现命令 ${cmd}`);
@@ -394,10 +433,10 @@ export async function createRedisAdapter(
       }
     },
 
-    async execute(statement: string): Promise<ExecResult> {
+    async execute(statement: string, _params?: unknown[], _database?: string, execOpts?: QueryExecOptions): Promise<ExecResult> {
       requireRw('写命令(execute)');
       try {
-        const args = parseAndCheck(statement, WRITE_COMMANDS, 'execute');
+        const args = parseAndCheck(statement, WRITE_COMMANDS, 'execute', execOpts?.confirmed === true);
         const cmd = args[0]!.toUpperCase();
         const reply = await client.sendCommand(args);
         const affected = typeof reply === 'number' ? reply : undefined;

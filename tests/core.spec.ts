@@ -220,7 +220,7 @@ describe('SQLite end-to-end: auth, CRUD, filter, danger confirmation, script san
 });
 
 describe('MCP Server & MCP App contract', () => {
-  it('exposes exactly 2 model tools, 6 app-only tools, complete annotations, and ui:// resource', async () => {
+  it('exposes exactly 3 model tools (db_query, db_execute, open_db_console), 6 app-only tools, complete annotations, and ui:// resource', async () => {
     const dir = makeTempDir();
     const { server, service } = createAgyDbToolServer(dir);
     try {
@@ -252,7 +252,7 @@ describe('MCP Server & MCP App contract', () => {
         const vis = (t._meta?.ui as { visibility?: string[] } | undefined)?.visibility;
         return Array.isArray(vis) && vis.length === 1 && vis[0] === 'app';
       });
-      expect(modelTools.map((t) => t.name).sort()).toEqual(['db_manager', 'open_db_console']);
+      expect(modelTools.map((t) => t.name).sort()).toEqual(['db_execute', 'db_query', 'open_db_console']);
       expect(appOnlyTools.map((t) => t.name).sort()).toEqual([
         'app_browse',
         'app_connections',
@@ -273,6 +273,20 @@ describe('MCP Server & MCP App contract', () => {
       }
 
       const byName = new Map(tools.map((t) => [t.name, t]));
+      expect(byName.get('db_query')?.annotations).toMatchObject({
+        title: 'Database Query (Read-Only)',
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      });
+      expect(byName.get('db_execute')?.annotations).toMatchObject({
+        title: 'Database Execute (Write / Script)',
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      });
       expect(byName.get('open_db_console')?.annotations).toMatchObject({
         readOnlyHint: true,
         destructiveHint: false,
@@ -285,15 +299,13 @@ describe('MCP Server & MCP App contract', () => {
         idempotentHint: true,
         openWorldHint: true,
       });
-      expect(byName.get('db_manager')?.annotations).toMatchObject({
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: true,
-      });
 
       const openTool = byName.get('open_db_console')!;
       expect((openTool._meta?.ui as { resourceUri?: string })?.resourceUri).toBe(APP_RESOURCE_URI);
+      const entrypoints = (
+        openTool._meta?.['com.google.antigravity/ui'] as { entrypoints?: Array<{ type: string; hideFloatingComposer?: boolean }> }
+      )?.entrypoints;
+      expect(entrypoints?.find((e) => e.type === 'aux_pane')?.hideFloatingComposer).toBe(true);
 
       const { resources } = (await listRes({ method: 'resources/list', params: {} })) as { resources: Array<{ uri: string; mimeType: string }> };
       expect(resources[0]?.uri).toBe(APP_RESOURCE_URI);
@@ -303,19 +315,21 @@ describe('MCP Server & MCP App contract', () => {
       expect(htmlRes.contents[0]?.mimeType).toBe(APP_MIME_TYPE);
       expect(htmlRes.contents[0]?.text.length).toBeGreaterThan(50);
 
-      // Entrypoint launch with empty `{}` works cleanly
+      // Entrypoint launch with empty `{}` works cleanly and does NOT leak knownProjects / auditTail
       const launch = (await callTool({ method: 'tools/call', params: { name: 'open_db_console', arguments: {} } })) as {
         isError?: boolean;
-        structuredContent?: { connections?: unknown[] };
+        structuredContent?: Record<string, unknown>;
       };
       expect(launch.isError).toBe(false);
       expect(Array.isArray(launch.structuredContent?.connections)).toBe(true);
+      expect('knownProjects' in (launch.structuredContent ?? {})).toBe(false);
+      expect('auditTail' in (launch.structuredContent ?? {})).toBe(false);
     } finally {
       await service.dispose();
     }
   });
 
-  it('invokes all 8 MCP tools (db_manager, open_db_console, app_state, app_connections, app_grants, app_browse, app_console, app_transfer) end-to-end', async () => {
+  it('invokes all 9 MCP tools (db_query, db_execute, open_db_console, app_state, app_connections, app_grants, app_browse, app_console, app_transfer) end-to-end', async () => {
     const dir = makeTempDir();
     const srcDb = path.join(dir, 'mcp-src.db');
     const dstDb = path.join(dir, 'mcp-dst.db');
@@ -453,11 +467,11 @@ describe('MCP Server & MCP App contract', () => {
       });
       expect((filteredRes.structuredContent?.data as { rowCount: number }).rowCount).toBe(1);
 
-      // 7. db_manager: list_connections, query, schema, preview via MCP handler
-      const dmList = await callTool('db_manager', { action: 'list_connections', project_path: projectPath });
+      // 7. db_query & db_execute: list_connections, query, execute, run_script, schema, preview + Zod validation
+      const dmList = await callTool('db_query', { action: 'list_connections', project_path: projectPath });
       expect(dmList.isError).toBe(false);
       expect(JSON.parse(dmList.content[0]!.text).connections.length).toBe(2);
-      const dmQuery = await callTool('db_manager', {
+      const dmQuery = await callTool('db_query', {
         action: 'query',
         project_path: projectPath,
         conn_id: 'src',
@@ -466,6 +480,31 @@ describe('MCP Server & MCP App contract', () => {
       });
       expect(dmQuery.isError).toBe(false);
       expect(JSON.parse(dmQuery.content[0]!.text).rows[0][0]).toBe('alpha');
+
+      // db_query rejects write action via Zod
+      const badQueryAction = await callTool('db_query', { action: 'execute', conn_id: 'src', statement: 'INSERT INTO items VALUES (9, "x")' });
+      expect(badQueryAction.isError).toBe(true);
+      expect(JSON.parse(badQueryAction.content[0]!.text).code).toBe('INVALID_ARGUMENT');
+
+      // db_execute executes write statement & run_script cleanly
+      const dmExec = await callTool('db_execute', {
+        action: 'execute',
+        project_path: projectPath,
+        conn_id: 'src',
+        statement: 'INSERT INTO items (id, label) VALUES (?, ?)',
+        params: [2, 'beta'],
+      });
+      expect(dmExec.isError).toBe(false);
+      expect(JSON.parse(dmExec.content[0]!.text).affectedRows).toBe(1);
+
+      const dmScript = await callTool('db_execute', {
+        action: 'run_script',
+        project_path: projectPath,
+        conn_id: 'src',
+        code: 'const r = await db.query("SELECT COUNT(*) FROM items"); return r.rows[0][0];',
+      });
+      expect(dmScript.isError).toBe(false);
+      expect(JSON.parse(dmScript.content[0]!.text)).toBe(2);
 
       // 8. app_transfer: config_get, config_set, start (with challenge), progress, live, history, logs, history_clear
       const cfgGet = await callTool('app_transfer', { op: 'config_get', projectPath });
@@ -505,15 +544,15 @@ describe('MCP Server & MCP App contract', () => {
       const cleared = await callTool('app_transfer', { op: 'history_clear', projectPath });
       expect(cleared.structuredContent?.ok).toBe(true);
 
-      // Verify transferred row in dst via db_manager
-      const dstCheck = await callTool('db_manager', {
+      // Verify transferred rows in dst via db_query
+      const dstCheck = await callTool('db_query', {
         action: 'query',
         project_path: projectPath,
         conn_id: 'dst',
         sql: 'SELECT COUNT(*) FROM items',
       });
       expect(dstCheck.isError).toBe(false);
-      expect(JSON.parse(dstCheck.content[0]!.text).rows[0][0]).toBe(1);
+      expect(JSON.parse(dstCheck.content[0]!.text).rows[0][0]).toBe(2);
 
       // app_grants audit_tail & revoke + app_connections remove
       const audit = await callTool('app_grants', { op: 'audit_tail', projectPath, limit: 50 });

@@ -13,6 +13,7 @@ import type {
   DatabaseAdapter,
   DbKind,
   ExecResult,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -59,6 +60,7 @@ export class DbToolError extends Error {
       | 'DRIVER_ERROR'
       | 'SCRIPT_TIMEOUT',
     message: string,
+    readonly details?: unknown,
   ) {
     super(message);
     this.name = 'DbToolError';
@@ -79,7 +81,7 @@ interface ConsoleTxSession {
   connId: string;
   adapter: DatabaseAdapter;
   lastAccess: number;
-  run(statement: string, params?: unknown[]): Promise<QueryResult | ExecResult>;
+  run(statement: string, params?: unknown[], execOpts?: QueryExecOptions): Promise<QueryResult | ExecResult>;
   finish(how: 'commit' | 'rollback'): Promise<void>;
 }
 
@@ -154,6 +156,7 @@ export class DbToolService {
       statement: string;
     }
   >();
+  private readonly transferCleanupTimers = new Set<NodeJS.Timeout>();
 
   constructor(readonly store: DbToolStore, opts?: DbToolServiceOptions) {
     this.resolver = opts?.adapterResolver ?? getAdapter;
@@ -654,6 +657,7 @@ export class DbToolService {
     params?: unknown[],
     challengeId?: string,
     database?: string,
+    maxRows?: number,
   ): Promise<QueryResult | NeedConfirm> {
     const statement = assertNonEmpty(sql, 'sql');
     return this.runGuarded({
@@ -663,7 +667,8 @@ export class DbToolService {
       statement,
       params,
       challengeId,
-      run: (adapter) => adapter.query(statement, params, database),
+      maxRows,
+      run: (adapter, execOpts) => adapter.query(statement, params, database, execOpts),
       rowsAffected: (r) => r.rowCount,
     });
   }
@@ -684,7 +689,7 @@ export class DbToolService {
       statement: stmt,
       params,
       challengeId,
-      run: (adapter) => adapter.execute(stmt, params, database),
+      run: (adapter, execOpts) => adapter.execute(stmt, params, database, execOpts),
       rowsAffected: (r) => r.affectedRows,
     });
   }
@@ -707,10 +712,40 @@ export class DbToolService {
     try {
       const result = await runScriptInChild({
         code: src,
-        dbQuery: async (sql, params, database) =>
-          this.unwrapForScript(await this.query(key, connId, sql, params, challengeId, database)),
-        dbExecute: async (statement, params, database) =>
-          this.unwrapForScript(await this.execute(key, connId, statement, params, challengeId, database)),
+        // 真正使用独立 sessionAdapter 执行脚本内的 db.query / db.execute，
+        // 这样超时时 sessionAdapter.close() 可立即中断当前会话连接而非关闭闲置对象
+        dbQuery: async (sql, params, database) => {
+          const statement = assertNonEmpty(sql, 'sql');
+          return this.unwrapForScript(
+            await this.runGuarded({
+              projectPath: key,
+              connId,
+              op: 'query',
+              statement,
+              params,
+              challengeId,
+              adapterOverride: sessionAdapter,
+              run: (adapter, execOpts) => adapter.query(statement, params, database, execOpts),
+              rowsAffected: (r) => r.rowCount,
+            }),
+          );
+        },
+        dbExecute: async (statement, params, database) => {
+          const stmt = assertNonEmpty(statement, 'statement');
+          return this.unwrapForScript(
+            await this.runGuarded({
+              projectPath: key,
+              connId,
+              op: 'execute',
+              statement: stmt,
+              params,
+              challengeId,
+              adapterOverride: sessionAdapter,
+              run: (adapter, execOpts) => adapter.execute(stmt, params, database, execOpts),
+              rowsAffected: (r) => r.affectedRows,
+            }),
+          );
+        },
         onLog: (level, text) =>
           // MCP stdio 协议要求 stdout 仅输出 JSON-RPC，脚本日志一律走 stderr
           console.error(`[db-script:${level}]`, text),
@@ -721,6 +756,16 @@ export class DbToolService {
       this.audit(key, connId, 'script', auditStmt, 'none', false, true);
       return result;
     } catch (e) {
+      // 结构化透传 NEEDS_CONFIRMATION（不再双层 JSON 字符串化，使 db_execute 与 DangerDialog 均可直接消费）
+      if (
+        e instanceof DbToolError &&
+        e.code === 'NEEDS_CONFIRMATION' &&
+        e.details &&
+        typeof e.details === 'object' &&
+        (e.details as NeedConfirm).needConfirmation === true
+      ) {
+        return e.details as NeedConfirm;
+      }
       if (!(e instanceof DbToolError && e.code === 'NEEDS_CONFIRMATION')) {
         this.audit(key, connId, 'script', auditStmt, 'none', false, false, this.errText(e));
       }
@@ -805,7 +850,7 @@ export class DbToolService {
     }
 
     try {
-      const result = await s.run(stmt, params);
+      const result = await s.run(stmt, params, { confirmed: verdict.level === 'danger' });
       this.audit(
         s.projectKey,
         s.connId,
@@ -866,7 +911,11 @@ export class DbToolService {
       return this.store.audit.tail(n);
     }
     const key = normalizeProjectKey(projectPath);
-    return this.store.audit.tail(n).filter((e) => e.projectPathKey === key || e.projectPathKey === '' || e.projectPathKey === GLOBAL_PROJECT_KEY);
+    // 在底层倒序扫描时即按项目过滤，避免全局 tail(n) 截断后漏掉当前项目的历史记录
+    return this.store.audit.tail(
+      n,
+      (e) => e.projectPathKey === key || e.projectPathKey === '' || e.projectPathKey === GLOBAL_PROJECT_KEY,
+    );
   }
 
   state(projectPath: string | undefined): {
@@ -898,6 +947,19 @@ export class DbToolService {
     if (this.consoleSweepTimer) {
       clearInterval(this.consoleSweepTimer);
       this.consoleSweepTimer = undefined;
+    }
+    for (const timer of this.transferCleanupTimers) {
+      clearTimeout(timer);
+    }
+    this.transferCleanupTimers.clear();
+    const activeTransfers = [...this.transferTasks.values()];
+    this.transferTasks.clear();
+    for (const entry of activeTransfers) {
+      try {
+        entry.task.cancel();
+      } catch {
+        // ignore
+      }
     }
     const sessions = [...this.consoleSessions.values()];
     this.consoleSessions.clear();
@@ -996,7 +1058,9 @@ export class DbToolService {
       srcDb ? ` 源=${locSeg(srcDb, srcSchema)}` : '',
       dstDb ? ` 目标=${locSeg(dstDb, dstSchema)}` : '',
     ].join('');
-    const statement = `数据传输 ${source.meta.kind}(${source.meta.id}) → ${target.meta.kind}(${target.meta.id}) 表[${tables.join(', ')}] 模式=${writeMode}${locPart}`;
+    const overwriteFlag = input.overwriteStructure === true;
+    // challenge 绑定串必须显式包含 writeMode 与 overwriteStructure，防止确认后篡改覆盖结构选项
+    const statement = `数据传输 ${source.meta.kind}(${source.meta.id}) → ${target.meta.kind}(${target.meta.id}) 表[${tables.join(', ')}] 模式=${writeMode} 覆盖结构=${overwriteFlag ? '是' : '否'}${locPart}`;
 
     const scope: ChallengeScope = { connId: input.targetConnId, projectKey: dstKey };
     if (!challengeId) {
@@ -1007,10 +1071,11 @@ export class DbToolService {
         challengeId: cid,
         statement,
         danger: 'danger',
-        reason:
-          writeMode === 'truncate'
+        reason: overwriteFlag
+          ? `【危险】将先 DROP 删除并重建目标库 ${target.meta.kind}(${target.meta.id}) 中 ${tables.length} 张表（writeMode=${writeMode}），原表结构与数据不可恢复，需要确认`
+          : writeMode === 'truncate'
             ? `【危险】将清空目标库 ${target.meta.kind}(${target.meta.id}) 中 ${tables.length} 张表的全部已有数据，随后重新写入，清空不可恢复，需要确认`
-            : `将向目标库 ${target.meta.kind}(${target.meta.id}) 建表并批量写入 ${tables.length} 张表，需要确认`,
+            : `将向目标库 ${target.meta.kind}(${target.meta.id}) 建表并批量写入 ${tables.length} 张表（模式=${writeMode}），需要确认`,
       };
     }
     if (!this.challenges.consume(challengeId, statement, scope)) {
@@ -1071,9 +1136,12 @@ export class DbToolService {
         !failed,
         failed ? `${s.failures.length} 个分片/表失败` : undefined,
       );
-      setTimeout(() => {
+      const cleanupTimer = setTimeout(() => {
+        this.transferCleanupTimers.delete(cleanupTimer);
         this.transferTasks.delete(task.id);
       }, TRANSFER_SNAPSHOT_TTL_MS);
+      cleanupTimer.unref?.();
+      this.transferCleanupTimers.add(cleanupTimer);
     });
     return { taskId: task.id };
   }
@@ -1237,9 +1305,11 @@ export class DbToolService {
       connId,
       adapter,
       lastAccess,
-      run: (stmt, params) =>
+      run: (stmt, params, execOpts) =>
         enqueue<QueryResult | ExecResult>(chain, () =>
-          SQL_READ_HEADS.has(sqlHead(stmt)) ? adapter.query(stmt, params) : adapter.execute(stmt, params),
+          SQL_READ_HEADS.has(sqlHead(stmt))
+            ? adapter.query(stmt, params, undefined, execOpts)
+            : adapter.execute(stmt, params, undefined, execOpts),
         ),
       finish: (how) => {
         if (settled) return Promise.resolve();
@@ -1317,16 +1387,26 @@ export class DbToolService {
     statement: string;
     params?: unknown[];
     challengeId?: string;
-    run: (adapter: DatabaseAdapter) => Promise<T>;
+    maxRows?: number;
+    adapterOverride?: DatabaseAdapter;
+    run: (adapter: DatabaseAdapter, execOpts: QueryExecOptions) => Promise<T>;
     rowsAffected?: (r: T) => number | undefined;
   }): Promise<T | NeedConfirm> {
     const { projectPath, connId, op, statement, challengeId } = args;
     if (args.params !== undefined && !Array.isArray(args.params)) {
       throw new DbToolError('INVALID_ARGUMENT', 'params 必须是数组（绑定参数）');
     }
-    const { key, adapter } = await this.authorize(projectPath, connId, op === 'execute');
+    const auth = await this.authorize(projectPath, connId, op === 'execute');
+    const { key, mode } = auth;
+    const adapter = args.adapterOverride ?? auth.adapter;
     const kind = adapter.kind;
     const verdict = classifyStatement(kind, statement, op);
+
+    // P0：在 ro 授权连接上，无论走 query 还是 execute，凡含写入或会话状态变更的语句直接抛 READ_ONLY（不签发 challenge）
+    if (mode === 'ro' && verdict.mutates) {
+      this.audit(key, connId, op, statement, verdict.level as DangerLevel, false, false, 'READ_ONLY');
+      throw new DbToolError('READ_ONLY', '该连接对本项目为只读授权（ro），拒绝写操作或修改会话状态');
+    }
 
     if (verdict.level === 'danger') {
       const scope: ChallengeScope = { connId, projectKey: key };
@@ -1347,8 +1427,13 @@ export class DbToolService {
       }
     }
 
+    const execOpts: QueryExecOptions = {
+      confirmed: verdict.level === 'danger',
+      ...(args.maxRows !== undefined ? { maxRows: args.maxRows } : {}),
+    };
+
     try {
-      const result = await args.run(adapter);
+      const result = await args.run(adapter, execOpts);
       this.audit(
         key,
         connId,
@@ -1378,7 +1463,8 @@ export class DbToolService {
 
   private unwrapForScript(r: unknown): unknown {
     if (r && typeof r === 'object' && (r as NeedConfirm).needConfirmation === true) {
-      throw new DbToolError('NEEDS_CONFIRMATION', JSON.stringify(r));
+      const nc = r as NeedConfirm;
+      throw new DbToolError('NEEDS_CONFIRMATION', nc.reason, nc);
     }
     return r;
   }
@@ -1462,11 +1548,12 @@ export async function handleToolAction(
   service: DbToolService,
   args: ToolActionArgs,
   projectPath: string,
+  opts?: { compact?: boolean; allowedActions?: readonly string[] },
 ): Promise<{ text: string; isError: boolean; data?: unknown }> {
   const action = args.action;
   const connId = pick(args, 'conn_id');
   const challengeId = pick(args, 'challenge_id');
-  const j = (v: unknown) => JSON.stringify(v, null, 2);
+  const j = (v: unknown) => (opts?.compact ? JSON.stringify(v) : JSON.stringify(v, null, 2));
 
   const ok = (data: unknown): { text: string; isError: boolean; data: unknown } => ({
     text: j(data),
@@ -1475,6 +1562,12 @@ export async function handleToolAction(
   });
 
   try {
+    if (opts?.allowedActions && !opts.allowedActions.includes(action)) {
+      throw new DbToolError(
+        'INVALID_ARGUMENT',
+        `当前工具不支持 action=${action}（允许: ${opts.allowedActions.join('/')}）`,
+      );
+    }
     switch (action) {
       case 'list_connections':
         return ok({

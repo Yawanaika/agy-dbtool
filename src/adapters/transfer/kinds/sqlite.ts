@@ -76,7 +76,11 @@ function statementFor(db: SqliteDatabase, sql: string) {
 }
 
 export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
+  const describeCache = new Map<string, TransferTable>();
+
   const describe = async (table: string): Promise<TransferTable> => {
+    const cached = describeCache.get(table);
+    if (cached) return cached;
     const tbl = assertIdent(table, '表名');
     const raw = db.prepare(`PRAGMA table_info(${quoteIdent(tbl)})`).all() as Record<string, unknown>[];
     if (raw.length === 0) throw new Error(`表不存在: ${tbl}`);
@@ -99,7 +103,9 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
         default: r.dflt_value == null ? null : String(r.dflt_value),
       };
     });
-    return { name: tbl, columns };
+    const resTable: TransferTable = { name: tbl, columns };
+    describeCache.set(table, resTable);
+    return resTable;
   };
 
   return {

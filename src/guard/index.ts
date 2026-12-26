@@ -1,7 +1,11 @@
 /**
  * 语句风险分级 + 一次性挑战（用户确认）凭据存储（MySQL / PostgreSQL / SQLite / Redis / MongoDB）。
+ *
+ * - SQL Guard 使用轻量词法分析器：区分单/双引号字符串、反引号标识符与 PostgreSQL 美元引号（$$...$$），
+ *   剥离普通注释但保留 MySQL 可执行条件注释（/*!...*\/）正文，防止字面量误报与注释/多语句/提权绕过。
+ * - ChallengeStore 底层委托 agy-plugin-kit/guard（SHA-256 + timingSafeEqual + 容量上限 + 自动过期清理）。
  */
-import { createHash, randomBytes } from 'node:crypto';
+import { ChallengeStore as KitChallengeStore, sha256Hex } from 'agy-plugin-kit/guard';
 import { DANGEROUS_COMMANDS, READ_COMMANDS, WRITE_COMMANDS, parseRedisCommand } from '../adapters/redis/index.js';
 import { DANGEROUS_OPS, READ_OPS } from '../adapters/mongodb/index.js';
 import type { DbKind } from '../adapters/types.js';
@@ -11,44 +15,255 @@ export type DangerLevel = 'danger' | 'warning' | 'none';
 export interface GuardVerdict {
   level: DangerLevel;
   reason?: string;
+  /** 为 true 表示语句包含写入或会话/服务器状态变更，ro 授权连接必须直接拒绝（READ_ONLY）。 */
+  mutates?: boolean;
 }
 
+/** 严格只读 SQL 起始关键字（移除 set/use 防止 ro 提权与污染连接池） */
 export const SQL_READ_HEADS: ReadonlySet<string> = new Set([
-  'select', 'with', 'show', 'describe', 'desc', 'explain', 'use', 'set', 'help', 'table', 'pragma',
+  'select',
+  'with',
+  'show',
+  'describe',
+  'desc',
+  'explain',
+  'help',
+  'table',
+  'pragma',
 ]);
 
-const SQL_DDL_RE = /^\s*(drop|truncate|alter|create|rename|comment|grant|revoke|vacuum|reindex|attach|detach)\b/i;
+const SQL_DDL_RE =
+  /^\s*(drop|truncate|alter|create|rename|comment|grant|revoke|vacuum|reindex|attach|detach|copy)\b/i;
 const SQL_DML_RE = /^\s*(insert|update|delete|merge|replace|upsert|call|do)\b/i;
-const SQL_MAINT_RE = /^\s*(shutdown|startup|analyze|optimize|check\s+table|repair|lock|unlock|kill|flush)\b/i;
+const SQL_MAINT_RE =
+  /^\s*(shutdown|startup|analyze|optimize|check\s+table|repair|lock|unlock|kill|flush|reset|discard|prepare|deallocate|execute)\b/i;
 
-const SQL_HIDDEN_DANGER_RE =
-  /[;]\s*\S|into\s+(outfile|dumpfile)|load_file\s*\(|set\s+(global|persist)|select\s+[\s\S]*\bfor\s+update\b/i;
-const SQL_WRITE_BODY_RE = /\b(insert|update|delete|merge|drop|alter|truncate)\b/i;
+const SQL_INTO_FILE_RE = /\binto\s+(outfile|dumpfile)\b/i;
+const SQL_COPY_PROGRAM_RE = /\bcopy\b[\s\S]*\b(?:to|from)\s+program\b/i;
+const SQL_LOCKING_READ_RE = /\bfor\s+(?:update|no\s+key\s+update)\b/i;
+const SQL_WRITE_BODY_RE =
+  /\b(insert|update|delete|merge|drop|alter|truncate|replace|create|grant|revoke|attach|detach)\b/i;
+const SQL_DANGEROUS_FUNC_RE =
+  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|load_extension|load_file)\s*\(/i;
+const SQL_MUTATING_FUNC_RE =
+  /\b(lo_import|lo_export|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|load_extension)\s*\(/i;
+
+const REDIS_READ_ONLY_DANGEROUS: ReadonlySet<string> = new Set(['KEYS', 'SORT_RO']);
 
 const MONGO_READ_OPS: ReadonlySet<string> = READ_OPS;
 const MONGO_WRITE_OPS: ReadonlySet<string> = new Set([
-  'insert', 'insertOne', 'insertMany',
-  'updateOne', 'updateMany', 'update', 'replaceOne', 'findOneAndUpdate', 'findAndModify', 'bulkWrite',
-  'deleteOne', 'deleteMany', 'delete',
-  'createCollection', 'create', 'renameCollection', 'mapReduce',
+  'insert',
+  'insertOne',
+  'insertMany',
+  'updateOne',
+  'updateMany',
+  'update',
+  'replaceOne',
+  'findOneAndUpdate',
+  'findAndModify',
+  'bulkWrite',
+  'deleteOne',
+  'deleteMany',
+  'delete',
+  'createCollection',
+  'create',
+  'renameCollection',
+  'mapReduce',
 ]);
 const MONGO_DANGEROUS_EXTRA: ReadonlySet<string> = new Set(['drop']);
 
-function stripSqlComments(statement: string): string {
-  return statement
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/#[^\n]*/g, ' ');
+export interface LexedSql {
+  /** 注释已剥离（保留 MySQL 条件注释正文），字符串与引号标识符已替换，适合关键字/WHERE/多语句检测 */
+  code: string;
+  /** 注释已剥离、字符串已替换，但保留双引号/反引号内标识符名称，适合危险函数名检测 */
+  identCode: string;
+  /** 首个有效关键字（小写） */
+  head: string;
+  /** 顶层分号后是否还有后续有效语句 */
+  hasMultiStatement: boolean;
+}
+
+/**
+ * 轻量 SQL 词法剥离器：
+ * - 区分 '...'、\"...\"、`...`、PostgreSQL $tag$...$tag$（含 $$...$$）；
+ * - 剥离 --、# 行注释与普通 /* ... *\/ 块注释；
+ * - 保留 MySQL 可执行条件注释 /*!50000 ... *\/ 的正文，确保其中的危险 SQL 无法绕过检测。
+ */
+export function lexSql(statement: string): LexedSql {
+  const len = statement.length;
+  const codeOut: string[] = [];
+  const identOut: string[] = [];
+  let i = 0;
+  let inConditionalComment = false;
+
+  while (i < len) {
+    const ch = statement[i]!;
+    const next = i + 1 < len ? statement[i + 1]! : '';
+
+    // 处于 MySQL 条件注释内部时，遇到 */ 结束条件注释（只吃掉结束符本身）
+    if (inConditionalComment && ch === '*' && next === '/') {
+      inConditionalComment = false;
+      codeOut.push(' ');
+      identOut.push(' ');
+      i += 2;
+      continue;
+    }
+
+    // 单行注释 -- ...
+    if (ch === '-' && next === '-') {
+      i += 2;
+      while (i < len && statement[i] !== '\n') i += 1;
+      codeOut.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+
+    // MySQL 单行注释 # ...
+    if (ch === '#') {
+      i += 1;
+      while (i < len && statement[i] !== '\n') i += 1;
+      codeOut.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+
+    // 块注释 /* ... */ 与 MySQL 条件注释 /*!50000 ... */
+    if (ch === '/' && next === '*') {
+      if (i + 2 < len && statement[i + 2] === '!') {
+        // MySQL 可执行条件注释：剥离 /*! 及紧随的版本号数字，保留正文参与词法分析
+        i += 3;
+        while (i < len && statement[i]! >= '0' && statement[i]! <= '9') i += 1;
+        inConditionalComment = true;
+        codeOut.push(' ');
+        identOut.push(' ');
+        continue;
+      }
+      // 普通块注释（支持 PostgreSQL 嵌套块注释深度计数）
+      let depth = 1;
+      i += 2;
+      while (i < len && depth > 0) {
+        if (statement[i] === '/' && statement[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (statement[i] === '*' && statement[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      codeOut.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+
+    // 单引号字符串 '...'（支持 '' 和 \' 转义）
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        const c = statement[i]!;
+        if (c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (statement[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      codeOut.push(" ' ' ");
+      identOut.push(" ' ' ");
+      continue;
+    }
+
+    // 双引号标识符或 MySQL 字符串 "..."（支持 "" 和 \" 转义）
+    if (ch === '"') {
+      i += 1;
+      const identBuf: string[] = [];
+      while (i < len) {
+        const c = statement[i]!;
+        if (c === '\\' && i + 1 < len) {
+          identBuf.push(statement[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (c === '"') {
+          if (statement[i + 1] === '"') {
+            identBuf.push('"');
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        identBuf.push(c);
+        i += 1;
+      }
+      codeOut.push(' _q_ ');
+      identOut.push(' ', identBuf.join(''), ' ');
+      continue;
+    }
+
+    // 反引号标识符 `...`（支持 `` 转义）
+    if (ch === '`') {
+      i += 1;
+      const identBuf: string[] = [];
+      while (i < len) {
+        const c = statement[i]!;
+        if (c === '`') {
+          if (statement[i + 1] === '`') {
+            identBuf.push('`');
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        identBuf.push(c);
+        i += 1;
+      }
+      codeOut.push(' _id_ ');
+      identOut.push(' ', identBuf.join(''), ' ');
+      continue;
+    }
+
+    // PostgreSQL 美元引号字符串 $tag$...$tag$（排除 $1 等参数占位符：tag 必须为空或以字母/下划线开头）
+    if (ch === '$') {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(statement.slice(i));
+      if (m) {
+        const tag = m[0];
+        const endIdx = statement.indexOf(tag, i + tag.length);
+        i = endIdx >= 0 ? endIdx + tag.length : len;
+        codeOut.push(" ' ' ");
+        identOut.push(" ' ' ");
+        continue;
+      }
+    }
+
+    codeOut.push(ch);
+    identOut.push(ch);
+    i += 1;
+  }
+
+  const code = codeOut.join('');
+  const identCode = identOut.join('');
+  const mHead = /^[\s(]*([a-zA-Z_]+)/.exec(code.trim());
+  const head = mHead?.[1]?.toLowerCase() ?? '';
+  const hasMultiStatement = /;\s*\S/.test(code);
+  return { code, identCode, head, hasMultiStatement };
 }
 
 export function sqlHead(statement: string): string {
-  const s = stripSqlComments(statement).trim();
-  const m = /^[\s(]*([a-zA-Z_]+)/.exec(s);
-  return m?.[1]?.toLowerCase() ?? '';
+  return lexSql(statement).head;
 }
 
 export function statementHash(statement: string): string {
-  return createHash('sha256').update(statement.trim(), 'utf8').digest('hex');
+  return sha256Hex(statement.trim());
 }
 
 export function classifyStatement(kind: DbKind, statement: string, op: 'query' | 'execute'): GuardVerdict {
@@ -58,52 +273,129 @@ export function classifyStatement(kind: DbKind, statement: string, op: 'query' |
 }
 
 function classifySql(statement: string, op: 'query' | 'execute'): GuardVerdict {
-  const head = sqlHead(statement);
-  if (head === '') return { level: 'danger', reason: '无法解析语句关键字，按危险语句处理' };
-
-  const body = stripSqlComments(statement);
-  const isRead = SQL_READ_HEADS.has(head);
-  if (isRead) {
-    // PRAGMA with '=' modifies database settings (e.g. PRAGMA foreign_keys = OFF)
-    if (head === 'pragma' && /=/.test(body)) {
-      if (op === 'query') return { level: 'danger', reason: '只读通道（query）不允许修改 PRAGMA 设置，需要确认' };
-      return { level: 'warning', reason: '修改 SQLite PRAGMA 配置' };
-    }
-    if (SQL_HIDDEN_DANGER_RE.test(body)) {
-      return { level: 'danger', reason: '读语句包含危险片段（多语句 / 文件读写 / 全局设置 / 锁读），需要确认' };
-    }
-    if (SQL_WRITE_BODY_RE.test(body)) {
-      return { level: 'danger', reason: '读语句体内包含写操作关键字（如 WITH...DELETE / EXPLAIN 写语句），需要确认' };
-    }
-    return { level: 'none' };
+  const { code, identCode, head, hasMultiStatement } = lexSql(statement);
+  if (head === '') {
+    return { level: 'danger', mutates: true, reason: '无法解析语句关键字，按危险语句处理' };
   }
 
-  if (SQL_DDL_RE.test(body)) return { level: 'danger', reason: 'DDL 不可回滚（隐式提交），可能破坏表结构或数据' };
-  if (SQL_DML_RE.test(body)) {
-    if (op === 'query') return { level: 'danger', reason: '只读通道（query）出现写语句，需要确认' };
-    return { level: 'warning', reason: '写操作将修改数据' };
+  // 1. 顶层分号多语句：无论读/写/DML 一律拦截（防 INSERT ...; DROP TABLE ... 堆叠注入）
+  if (hasMultiStatement) {
+    return { level: 'danger', mutates: true, reason: '检测到多语句（顶层分号分隔），存在堆叠注入风险，需要确认' };
   }
-  if (SQL_MAINT_RE.test(body)) return { level: 'danger', reason: '维护/管理命令影响服务器状态，需要确认' };
 
-  if (op === 'query') return { level: 'danger', reason: `只读通道（query）出现非读取语句（${head}），需要确认` };
-  return { level: 'warning', reason: `未识别的语句类型（${head}），请确认后执行` };
+  // 2. 会话/连接池状态变更（SET / USE）：禁止在 ro 放行，防 SET TRANSACTION READ WRITE 或污染连接池
+  if (head === 'set' || head === 'use') {
+    return {
+      level: 'danger',
+      mutates: true,
+      reason: `${head.toUpperCase()} 会修改会话/全局状态或切换库并污染连接池，需要确认`,
+    };
+  }
+
+  // 3. 文件读写与外部命令执行
+  if (SQL_COPY_PROGRAM_RE.test(code)) {
+    return { level: 'danger', mutates: true, reason: 'COPY ... PROGRAM 可在数据库主机执行外部命令，需要确认' };
+  }
+  if (SQL_INTO_FILE_RE.test(code)) {
+    return { level: 'danger', mutates: true, reason: 'INTO OUTFILE/DUMPFILE 会写入服务器文件系统，需要确认' };
+  }
+
+  // 4. 危险内置函数（PG 文件/大对象/进程控制、SQLite load_extension、MySQL load_file）
+  if (SQL_DANGEROUS_FUNC_RE.test(identCode)) {
+    return {
+      level: 'danger',
+      mutates: SQL_MUTATING_FUNC_RE.test(identCode),
+      reason: '语句调用了危险内置函数（文件读写 / 扩展加载 / 进程终止），需要确认',
+    };
+  }
+
+  // 5. SQLite PRAGMA：拦截 PRAGMA name = val 与 PRAGMA name(val)
+  if (head === 'pragma') {
+    const mutatingPragma = /=/.test(code) || /\(\s*[^)\s]/.test(code);
+    if (mutatingPragma) {
+      return {
+        level: 'danger',
+        mutates: true,
+        reason: '修改或带参调用 SQLite PRAGMA 可能绕过只读/安全限制，需要确认',
+      };
+    }
+    return { level: 'none', mutates: false };
+  }
+
+  // 6. 读语句白名单
+  if (SQL_READ_HEADS.has(head)) {
+    if (SQL_LOCKING_READ_RE.test(code)) {
+      return { level: 'danger', mutates: true, reason: '读语句包含写锁（FOR UPDATE），可能阻塞并发，需要确认' };
+    }
+    if (SQL_WRITE_BODY_RE.test(code)) {
+      return {
+        level: 'danger',
+        mutates: true,
+        reason: '读语句体内包含写操作关键字（如 WITH...DELETE / EXPLAIN 写语句），需要确认',
+      };
+    }
+    return { level: 'none', mutates: false };
+  }
+
+  // 7. DDL / 权限 / 附加库
+  if (SQL_DDL_RE.test(code)) {
+    return { level: 'danger', mutates: true, reason: 'DDL 不可回滚（隐式提交），可能破坏表结构或数据' };
+  }
+
+  // 8. DML（无 WHERE 的 DELETE / UPDATE 升级为 danger）
+  if (SQL_DML_RE.test(code)) {
+    if ((head === 'delete' || head === 'update') && !/\bwhere\b/i.test(code)) {
+      return {
+        level: 'danger',
+        mutates: true,
+        reason: `无 WHERE 条件的 ${head.toUpperCase()} 将影响整表数据，需要确认`,
+      };
+    }
+    if (op === 'query') {
+      return { level: 'danger', mutates: true, reason: '只读通道（query）出现写语句，需要确认' };
+    }
+    return { level: 'warning', mutates: true, reason: '写操作将修改数据' };
+  }
+
+  // 9. 维护与管理命令
+  if (SQL_MAINT_RE.test(code)) {
+    return { level: 'danger', mutates: true, reason: '维护/管理命令影响服务器状态，需要确认' };
+  }
+
+  if (op === 'query') {
+    return { level: 'danger', mutates: true, reason: `只读通道（query）出现非读取语句（${head}），需要确认` };
+  }
+  return { level: 'warning', mutates: true, reason: `未识别的语句类型（${head}），请确认后执行` };
 }
 
 function classifyRedis(statement: string, op: 'query' | 'execute'): GuardVerdict {
-  const parts = parseRedisCommand(statement);
+  let parts: string[];
+  try {
+    parts = parseRedisCommand(statement);
+  } catch {
+    return { level: 'danger', mutates: true, reason: '无法解析 Redis 命令，按危险命令处理' };
+  }
   const head = (parts[0] ?? '').toUpperCase();
-  if (head === '') return { level: 'danger', reason: '无法解析 Redis 命令，按危险命令处理' };
+  if (head === '') return { level: 'danger', mutates: true, reason: '无法解析 Redis 命令，按危险命令处理' };
 
   if (DANGEROUS_COMMANDS.has(head)) {
-    return { level: 'danger', reason: `Redis 危险命令 ${head}，可能清空/重配置实例，需要确认` };
+    return {
+      level: 'danger',
+      mutates: !REDIS_READ_ONLY_DANGEROUS.has(head),
+      reason: `Redis 危险命令 ${head}，可能清空/重配置实例，需要确认`,
+    };
   }
   if (WRITE_COMMANDS.has(head)) {
-    if (op === 'query') return { level: 'danger', reason: `只读通道（query）出现 Redis 写命令 ${head}，需要确认` };
-    return { level: 'warning', reason: `Redis 写命令 ${head} 将修改数据` };
+    if (op === 'query') {
+      return { level: 'danger', mutates: true, reason: `只读通道（query）出现 Redis 写命令 ${head}，需要确认` };
+    }
+    return { level: 'warning', mutates: true, reason: `Redis 写命令 ${head} 将修改数据` };
   }
-  if (READ_COMMANDS.has(head)) return { level: 'none' };
-  if (op === 'query') return { level: 'danger', reason: `只读通道（query）出现未识别的 Redis 命令（${head}），需要确认` };
-  return { level: 'warning', reason: `未识别的 Redis 命令（${head}），请确认后执行` };
+  if (READ_COMMANDS.has(head)) return { level: 'none', mutates: false };
+  if (op === 'query') {
+    return { level: 'danger', mutates: true, reason: `只读通道（query）出现未识别的 Redis 命令（${head}），需要确认` };
+  }
+  return { level: 'warning', mutates: true, reason: `未识别的 Redis 命令（${head}），请确认后执行` };
 }
 
 function classifyMongo(statement: string, op: 'query' | 'execute'): GuardVerdict {
@@ -114,23 +406,27 @@ function classifyMongo(statement: string, op: 'query' | 'execute'): GuardVerdict
       head = Object.keys(parsed as Record<string, unknown>)[0] ?? '';
     }
   } catch {
-    return { level: 'danger', reason: 'MongoDB 命令不是合法 JSON 对象，按危险命令处理' };
+    return { level: 'danger', mutates: true, reason: 'MongoDB 命令不是合法 JSON 对象，按危险命令处理' };
   }
-  if (head === '') return { level: 'danger', reason: '无法解析 MongoDB 命令，按危险命令处理' };
+  if (head === '') return { level: 'danger', mutates: true, reason: '无法解析 MongoDB 命令，按危险命令处理' };
 
   if (DANGEROUS_OPS.has(head)) {
-    return { level: 'danger', reason: `MongoDB 危险操作 ${head}，可能删库/删集合，需要确认` };
+    return { level: 'danger', mutates: true, reason: `MongoDB 危险操作 ${head}，可能删库/删集合，需要确认` };
   }
   if (MONGO_DANGEROUS_EXTRA.has(head)) {
-    return { level: 'danger', reason: `MongoDB 危险操作 ${head}（删除整个集合），需要确认` };
+    return { level: 'danger', mutates: true, reason: `MongoDB 危险操作 ${head}（删除整个集合），需要确认` };
   }
   if (MONGO_WRITE_OPS.has(head)) {
-    if (op === 'query') return { level: 'danger', reason: `只读通道（query）出现 MongoDB 写操作 ${head}，需要确认` };
-    return { level: 'warning', reason: `MongoDB 写操作 ${head} 将修改数据` };
+    if (op === 'query') {
+      return { level: 'danger', mutates: true, reason: `只读通道（query）出现 MongoDB 写操作 ${head}，需要确认` };
+    }
+    return { level: 'warning', mutates: true, reason: `MongoDB 写操作 ${head} 将修改数据` };
   }
-  if (MONGO_READ_OPS.has(head)) return { level: 'none' };
-  if (op === 'query') return { level: 'danger', reason: `只读通道（query）出现未识别的 MongoDB 操作（${head}），需要确认` };
-  return { level: 'warning', reason: `未识别的 MongoDB 操作（${head}），请确认后执行` };
+  if (MONGO_READ_OPS.has(head)) return { level: 'none', mutates: false };
+  if (op === 'query') {
+    return { level: 'danger', mutates: true, reason: `只读通道（query）出现未识别的 MongoDB 操作（${head}），需要确认` };
+  }
+  return { level: 'warning', mutates: true, reason: `未识别的 MongoDB 操作（${head}），请确认后执行` };
 }
 
 export interface Challenge {
@@ -151,63 +447,59 @@ export interface ChallengeStoreOptions {
   ttlMs?: number;
   now?: () => number;
   sweepIntervalMs?: number;
+  maxEntries?: number;
+}
+
+function encodeScopeKey(scope?: ChallengeScope): string {
+  return scope ? `${scope.projectKey}\0${scope.connId}` : '';
 }
 
 export class ChallengeStore {
-  private readonly ttl: number;
-  private readonly nowFn: () => number;
-  private readonly map = new Map<string, Challenge>();
-  private timer: NodeJS.Timeout | undefined;
-  private disposed = false;
+  private readonly inner: KitChallengeStore;
+  private readonly unscopedIds = new Set<string>();
 
   constructor(opts?: ChallengeStoreOptions) {
-    this.ttl = opts?.ttlMs ?? 5 * 60 * 1000;
-    this.nowFn = opts?.now ?? (() => Date.now());
-    const interval = opts?.sweepIntervalMs ?? 60 * 1000;
-    if (interval > 0) {
-      this.timer = setInterval(() => this.sweep(), interval);
-      this.timer.unref?.();
-    }
+    this.inner = new KitChallengeStore({
+      ttlMs: opts?.ttlMs ?? 5 * 60 * 1000,
+      maxEntries: opts?.maxEntries ?? 1024,
+      prefix: 'c_',
+      idBytes: 12,
+      sweepIntervalMs: opts?.sweepIntervalMs ?? 60 * 1000,
+      now: opts?.now,
+    });
+  }
+
+  get size(): number {
+    return this.inner.size;
   }
 
   create(statement: string, scope?: ChallengeScope): Challenge {
-    if (this.disposed) throw new Error('ChallengeStore 已关闭');
-    const now = this.nowFn();
-    const ch: Challenge = {
-      id: 'c_' + randomBytes(12).toString('hex'),
-      statementHash: statementHash(statement),
-      createdAt: now,
-      expiresAt: now + this.ttl,
+    const scopeKey = encodeScopeKey(scope);
+    const rec = this.inner.issue(statement.trim(), scopeKey);
+    if (!scope) {
+      this.unscopedIds.add(rec.id);
+    }
+    return {
+      id: rec.id,
+      statementHash: rec.hash,
+      createdAt: rec.createdAt,
+      expiresAt: rec.expiresAt,
       ...(scope ? { connId: scope.connId, projectKey: scope.projectKey } : {}),
     };
-    this.map.set(ch.id, ch);
-    return ch;
   }
 
   consume(id: string, statement: string, scope?: ChallengeScope): boolean {
-    const ch = this.map.get(id);
-    if (!ch) return false;
-    this.map.delete(id);
-    if (this.nowFn() > ch.expiresAt) return false;
-    if (ch.statementHash !== statementHash(statement)) return false;
-    if (ch.connId !== undefined && ch.connId !== scope?.connId) return false;
-    if (ch.projectKey !== undefined && ch.projectKey !== scope?.projectKey) return false;
-    return true;
+    const wasUnscoped = this.unscopedIds.delete(id);
+    const scopeKey = wasUnscoped ? '' : encodeScopeKey(scope);
+    return this.inner.consume(id, statement.trim(), scopeKey);
   }
 
   sweep(): void {
-    const now = this.nowFn();
-    for (const [id, ch] of this.map) {
-      if (now > ch.expiresAt) this.map.delete(id);
-    }
+    this.inner.sweep();
   }
 
   dispose(): void {
-    this.disposed = true;
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
-    this.map.clear();
+    this.unscopedIds.clear();
+    this.inner.dispose();
   }
 }

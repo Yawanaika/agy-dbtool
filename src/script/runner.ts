@@ -1,5 +1,5 @@
 /**
- * run_script 子进程沙箱执行器（Node --permission 禁 fs + node:vm 隔离 + 60s SIGKILL）。
+ * run_script 子进程沙箱执行器（Node --permission/--experimental-permission 禁 fs + 256MB 堆上限 + node:vm 隔离 + 60s SIGKILL）。
  */
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -17,14 +17,30 @@ export interface ScriptRunOptions {
   onTimeout?: () => void;
 }
 
-function permissionFlags(): string[] {
-  const major = Number(process.versions.node.split('.')[0]);
-  return major >= 22 ? ['--permission'] : ['--experimental-permission'];
+/**
+ * Node 22.5–22.12 仍需 `--experimental-permission`，Node >= 22.13 或 >= 23 使用稳定标志 `--permission`。
+ * 统一附加 `--max-old-space-size=256` 防止脚本内存耗尽宿主进程。
+ */
+export function permissionFlags(nodeVersion = process.versions.node): string[] {
+  const parts = nodeVersion.split('.');
+  const major = Number(parts[0] ?? 0);
+  const minor = Number(parts[1] ?? 0);
+  const permFlag = major > 22 || (major === 22 && minor >= 13) ? '--permission' : '--experimental-permission';
+  return [permFlag, '--max-old-space-size=256'];
 }
 
 const ENV_ALLOWLIST = [
-  'PATH', 'SYSTEMROOT', 'SYSTEMDRIVE', 'TEMP', 'TMP', 'COMSPEC', 'PATHEXT',
-  'USERPROFILE', 'HOME', 'LANG', 'TZ',
+  'PATH',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'TEMP',
+  'TMP',
+  'COMSPEC',
+  'PATHEXT',
+  'USERPROFILE',
+  'HOME',
+  'LANG',
+  'TZ',
 ] as const;
 
 export function minimalEnv(): NodeJS.ProcessEnv {
@@ -50,10 +66,24 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
   >();
   let settled = false;
 
+  const safeSend = (msg: Record<string, unknown>): void => {
+    if (!child.connected || child.killed) return;
+    try {
+      child.send(msg, () => {});
+    } catch {
+      // IPC channel may have closed concurrently
+    }
+  };
+
+  const cleanupPending = (): void => {
+    pendingDb.clear();
+  };
+
   return new Promise<unknown>((resolve, reject) => {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      cleanupPending();
       child.kill('SIGKILL');
       opts.onTimeout?.();
       reject(
@@ -81,11 +111,20 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
       if (msg.type === 'db') {
         const reqId = Number(msg.reqId);
         pendingDb.set(reqId, (r) => {
-          child.send({ type: 'dbResult', reqId, ...r }, () => {});
+          pendingDb.delete(reqId);
+          safeSend({ type: 'dbResult', reqId, ...r });
         });
         void handleDbCall(String(msg.method ?? ''), Array.isArray(msg.args) ? msg.args : [])
-          .then((result) => pendingDb.get(reqId)?.({ ok: true, result }))
-          .catch((e) => pendingDb.get(reqId)?.({ ok: false, error: errorOf(e) }));
+          .then((result) => {
+            const reply = pendingDb.get(reqId);
+            pendingDb.delete(reqId);
+            reply?.({ ok: true, result });
+          })
+          .catch((e) => {
+            const reply = pendingDb.get(reqId);
+            pendingDb.delete(reqId);
+            reply?.({ ok: false, error: errorOf(e) });
+          });
         return;
       }
       if (msg.type === 'log') {
@@ -95,17 +134,24 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
       if (msg.type === 'done' && !settled) {
         settled = true;
         clearTimeout(timer);
+        cleanupPending();
         child.kill();
         if (msg.ok) {
           resolve(msg.result);
         } else {
           const err = msg.error ?? {};
-          if (err.code === 'NEEDS_CONFIRMATION' && err.payload) {
-            reject(new DbToolError('NEEDS_CONFIRMATION', JSON.stringify(err.payload)));
+          if (err.code === 'NEEDS_CONFIRMATION' && err.payload && typeof err.payload === 'object') {
+            const reason =
+              typeof (err.payload as { reason?: unknown }).reason === 'string'
+                ? (err.payload as { reason: string }).reason
+                : err.message ?? '危险操作，需要用户确认';
+            reject(new DbToolError('NEEDS_CONFIRMATION', reason, err.payload));
           } else if (err.code === 'SCRIPT_TIMEOUT') {
             reject(new DbToolError('SCRIPT_TIMEOUT', err.message ?? '脚本执行超时'));
           } else if (err.code === 'READ_ONLY') {
             reject(new DbToolError('READ_ONLY', err.message ?? '该连接为只读授权，拒绝写操作'));
+          } else if (err.code === 'INVALID_CHALLENGE') {
+            reject(new DbToolError('INVALID_CHALLENGE', err.message ?? '确认凭据无效，请重新发起'));
           } else {
             reject(new Error(err.message ?? '脚本执行失败'));
           }
@@ -117,20 +163,26 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupPending();
       reject(new Error(`脚本进程异常退出（code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''}）`));
     });
     child.on('error', (e) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupPending();
       reject(new DbToolError('DRIVER_ERROR', `脚本进程启动失败: ${e.message}`));
     });
 
-    child.send({ type: 'run', code: opts.code }, () => {});
+    safeSend({ type: 'run', code: opts.code });
   });
 
   async function handleDbCall(method: string, args: unknown[]): Promise<unknown> {
-    const [statement, rawParams, rawDatabase] = args as [string, unknown[] | null | undefined, string | null | undefined];
+    const [statement, rawParams, rawDatabase] = args as [
+      string,
+      unknown[] | null | undefined,
+      string | null | undefined,
+    ];
     const params = rawParams ?? undefined;
     const database = rawDatabase ?? undefined;
     if (method === 'query') return opts.dbQuery(statement, params, database);
@@ -141,6 +193,9 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
   function errorOf(e: unknown): { code?: string; message: string; payload?: unknown } {
     if (e instanceof DbToolError) {
       if (e.code === 'NEEDS_CONFIRMATION') {
+        if (e.details && typeof e.details === 'object') {
+          return { code: e.code, message: e.message, payload: e.details };
+        }
         let payload: unknown;
         try {
           payload = JSON.parse(e.message);

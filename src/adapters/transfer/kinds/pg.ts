@@ -123,7 +123,11 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
     return rows[0]?.oid != null ? String(rows[0].oid) : null;
   };
 
+  const describeCache = new Map<string, TransferTable>();
+
   const describe = async (table: string): Promise<TransferTable> => {
+    const cached = describeCache.get(table);
+    if (cached) return cached;
     const tbl = table;
     const rows = await q(
       `SELECT column_name, data_type, udt_name, is_nullable, column_default, character_maximum_length,
@@ -190,11 +194,13 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
         comment: colComments.get(name),
       };
     });
-    return {
+    const resTable: TransferTable = {
       name: tbl,
       columns,
       comment: tableComment == null || tableComment === '' ? undefined : String(tableComment),
     };
+    describeCache.set(table, resTable);
+    return resTable;
   };
 
   return {
@@ -281,7 +287,7 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
          JOIN pg_catalog.pg_am am ON am.oid = i.relam
          CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS kk(attnum, ord)
          LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attnum = kk.attnum
-         WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary
+         WHERE n.nspname = $1 AND t.relname = $2 AND NOT ix.indisprimary AND ix.indpred IS NULL
          ORDER BY i.relname, kk.ord`,
         [schema, tbl],
       );
@@ -435,8 +441,9 @@ export function createPgTransferWriter(
         const qualified = `${quoteIdent(schema)}.${quoteIdent(table.name)}`;
         await pool.query(
           `SELECT setval(pg_get_serial_sequence($1, $2),
-                         GREATEST((SELECT COALESCE(MAX(${quoteIdent(seqName)}), 0) FROM ${qualified}), 0) + 1, false)`,
-          [`${schema}.${table.name}`, c.name],
+                         GREATEST((SELECT COALESCE(MAX(${quoteIdent(seqName)}), 0) FROM ${qualified}), 0) + 1, false)
+           WHERE pg_get_serial_sequence($1, $2) IS NOT NULL`,
+          [qualified, c.name],
         );
       }
     },

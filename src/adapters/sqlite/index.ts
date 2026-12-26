@@ -7,12 +7,14 @@
  *  2. better-sqlite3（可选回退；未安装或本地编译失败时动态加载回退到明确报错）
  */
 import { basename } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AccessMode,
   AdapterFactory,
   ColumnInfo,
   DatabaseAdapter,
   ExecResult,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -21,6 +23,7 @@ import {
   assertIdent,
   clampLimit,
   clampOffset,
+  DEFAULT_SQL_QUERY_MAX_ROWS,
   escapeLikePattern,
   humanize,
   normalizeCell,
@@ -33,6 +36,7 @@ interface SqliteStatement {
   /** node:sqlite 需 Node ≥ 22.16.0 才有（22.13–22.15 可加载但无此方法），取列名走 stmtColumns */
   columns?(): { name: string }[];
   all(...params: unknown[]): Record<string, unknown>[];
+  iterate?(...params: unknown[]): IterableIterator<Record<string, unknown>>;
   get(...params: unknown[]): Record<string, unknown> | undefined;
   run(...params: unknown[]): { changes?: number | bigint };
   /** bigint 读取开关：node:sqlite 为 setReadBigInts，better-sqlite3 为 safeIntegers（按驱动可选） */
@@ -104,14 +108,21 @@ async function loadDriver(): Promise<DriverLoadResult> {
   return result;
 }
 
-function resolveFile(conn: ResolvedConnection): string {
+export function resolveFile(conn: ResolvedConnection): string {
   if (conn.fields) {
     const f = conn.fields;
-    const path = f.database ?? f.path ?? f.file;
-    if (path != null && String(path) !== '') return String(path);
+    const p = f.database ?? f.path ?? f.file;
+    if (p != null && String(p) !== '') return String(p);
   }
   if (conn.url) {
-    return conn.url.startsWith('file://') ? conn.url.slice('file://'.length) : conn.url;
+    if (conn.url.startsWith('file://')) {
+      try {
+        return fileURLToPath(conn.url);
+      } catch {
+        return decodeURIComponent(conn.url.slice('file://'.length));
+      }
+    }
+    return conn.url;
   }
   throw new Error('sqlite 连接缺少文件路径（fields.database / fields.path 或 url）');
 }
@@ -141,11 +152,17 @@ export async function openRaw(
   }
 }
 
-function toQueryResult(raw: Record<string, unknown>[], columns: string[]): QueryResult {
+function enableBigInts(stmt: SqliteStatement): void {
+  stmt.setReadBigInts?.(true);
+  stmt.safeIntegers?.(true);
+}
+
+function toQueryResult(raw: Record<string, unknown>[], columns: string[], truncated = false): QueryResult {
   return {
     columns,
     rows: raw.map((r) => columns.map((c) => normalizeCell(r[c]))),
     rowCount: raw.length,
+    ...(truncated ? { truncated: true } : {}),
   };
 }
 
@@ -203,11 +220,28 @@ export async function createSqliteAdapter(
         return { ok: true, serverInfo: `SQLite ${String(row?.v ?? '')} (${driver})` };
       }),
 
-    query: (sql, params) =>
+    query: (sql, params, _database, queryOpts?: QueryExecOptions) =>
       humanize('sqlite 查询失败', async () => {
         const stmt = db.prepare(sql);
-        const raw = stmt.all(...(params ?? [])) as Record<string, unknown>[];
-        return toQueryResult(raw, stmtColumns(stmt, raw));
+        enableBigInts(stmt);
+        const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
+        const bindParams = params ?? [];
+        if (maxRows > 0 && typeof stmt.iterate === 'function') {
+          const raw: Record<string, unknown>[] = [];
+          let truncated = false;
+          for (const row of stmt.iterate(...bindParams)) {
+            if (raw.length >= maxRows) {
+              truncated = true;
+              break;
+            }
+            raw.push(row);
+          }
+          return toQueryResult(raw, stmtColumns(stmt, raw), truncated);
+        }
+        const all = stmt.all(...bindParams) as Record<string, unknown>[];
+        const truncated = maxRows > 0 && all.length > maxRows;
+        const raw = truncated ? all.slice(0, maxRows) : all;
+        return toQueryResult(raw, stmtColumns(stmt, raw), truncated);
       }),
 
     execute: (statement, params) =>
@@ -265,6 +299,7 @@ export async function createSqliteAdapter(
         const lim = clampLimit(limit);
         const off = clampOffset(offset);
         const stmt = db.prepare(`SELECT * FROM ${tbl} LIMIT ? OFFSET ?`);
+        enableBigInts(stmt);
         const raw = stmt.all(lim, off) as Record<string, unknown>[];
         return toQueryResult(raw, stmtColumns(stmt, raw));
       }),
@@ -301,6 +336,7 @@ export async function createSqliteAdapter(
         const stmt = db.prepare(
           `SELECT * FROM ${tbl} WHERE ${sqliteSearchWhere(cols)} LIMIT ? OFFSET ?`,
         );
+        enableBigInts(stmt);
         const raw = stmt.all(
           ...cols.map(() => '%' + escapeLikePattern(keyword) + '%'),
           lim,
@@ -318,6 +354,7 @@ export async function createSqliteAdapter(
         if (conds.length === 0) return { columns: [], rows: [], rowCount: 0 };
         const { where, params } = buildFilterWhereSql(conds, logic, sqliteFilterDialect, logics);
         const stmt = db.prepare(`SELECT * FROM ${tbl} WHERE ${where} LIMIT ? OFFSET ?`);
+        enableBigInts(stmt);
         const raw = stmt.all(...params, lim, off) as Record<string, unknown>[];
         return toQueryResult(raw, stmtColumns(stmt, raw));
       }),

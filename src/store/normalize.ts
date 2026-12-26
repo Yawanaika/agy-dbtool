@@ -1,17 +1,22 @@
 /**
- * projectPathKey 规范化。
- * 支持 '*' 表示全局授权通配符，其余路径按 OS 语义归一。
+ * projectPathKey 规范化与祖先路径匹配：委托给 agy-plugin-kit/mcp。
+ * 支持 '*' 全局通配符、realpathSync 解析、空串保护与 Windows 路径规范化。
  */
-import * as path from 'node:path';
+import {
+  GLOBAL_PROJECT_KEY,
+  isSameOrSubpath,
+  matchDeepestAncestorKey,
+  normalizeProjectKey as kitNormalizeProjectKey,
+  type NormalizeProjectKeyOptions,
+} from 'agy-plugin-kit/mcp';
 
-export const GLOBAL_PROJECT_KEY = '*';
+export { GLOBAL_PROJECT_KEY, isSameOrSubpath, matchDeepestAncestorKey, type NormalizeProjectKeyOptions };
 
-export function normalizeProjectKey(p: string, platform: NodeJS.Platform = process.platform): string {
-  const trimmed = p.trim();
-  if (trimmed === GLOBAL_PROJECT_KEY) return GLOBAL_PROJECT_KEY;
-  let key = path.resolve(trimmed).replace(/\\/g, '/');
-  key = key.replace(/^([A-Z]):/, (_m, drive: string) => `${drive.toLowerCase()}:`);
-  if (platform === 'win32') key = key.toLowerCase();
-  if (key.length > 1) key = key.replace(/\/+$/, '');
-  return key;
+export function normalizeProjectKey(
+  p: string,
+  platformOrOpts?: NodeJS.Platform | NormalizeProjectKeyOptions,
+): string {
+  const opts: NormalizeProjectKeyOptions | undefined =
+    typeof platformOrOpts === 'string' ? { platform: platformOrOpts } : platformOrOpts;
+  return kitNormalizeProjectKey(p, opts);
 }

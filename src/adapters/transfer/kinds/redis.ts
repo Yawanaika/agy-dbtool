@@ -208,8 +208,24 @@ export function createRedisTransferReader(raw: RedisRawClient): TransferReader {
 
     describe: async () => envelope(),
 
-    // 不能直接用 dbSize()：它把 __dbt_xfer:* 登记键也算进去，进度分母虚高导致永远到不了 100%
-    count: async () => Math.max(0, Number(await raw.dbSize() ?? 0) - 2),
+    // 精确扣除实际存在的 __dbt_xfer:* 内部登记键数量，避免源库不含登记键时硬减 2 导致计数偏低
+    count: async () => {
+      const total = Number((await raw.dbSize()) ?? 0);
+      if (total <= 0) return 0;
+      let internalCount = 0;
+      try {
+        for await (const batch of raw.scanIterator({ MATCH: `${INTERNAL_PREFIX}*`, COUNT: SCAN_COUNT })) {
+          for (const k of batch ?? []) {
+            if (isInternal(k)) internalCount += 1;
+          }
+          if (internalCount >= total) break;
+        }
+      } catch {
+        // 扫描异常时回退为不扣减
+        internalCount = 0;
+      }
+      return Math.max(0, total - internalCount);
+    },
 
     shardKey: async (): Promise<ShardKeyType | null> => null, // SCAN 无全序键 -> 编排层走 runOffset
     // 省略 keyAt：无分片并行
@@ -403,6 +419,7 @@ export function createRedisTransferWriter(raw: RedisRawClient, writeMode: WriteM
       }
 
       let written = 0;
+      const createdKeys: Key[] = [];
       try {
         for (const { r, skip, present } of planned) {
           if (skip) continue;
@@ -415,6 +432,9 @@ export function createRedisTransferWriter(raw: RedisRawClient, writeMode: WriteM
 
           // replace：预检已确认存在，先删再重建（含残留 TTL）
           if (writeMode === 'replace' && present) await raw.sendCommand(['DEL', keyArg]);
+
+          // 仅登记本次新建键用于异常回滚，避免 replace 模式下误删目标端原有键
+          if (!present) createdKeys.push(keyArg);
 
           if (dump !== null) {
             // 同构 Redis 保真：RESTORE 自带 TTL 与 REPLACE，无需额外 PEXPIRE/PERSIST
@@ -429,10 +449,8 @@ export function createRedisTransferWriter(raw: RedisRawClient, writeMode: WriteM
         }
         if (written > 0) wroteAny.add(table.name);
       } catch (e) {
-        // 写入中途失败（网络/命令错误）：回滚本批已写的键与登记，保持「失败整批回滚」
-        for (const { r, skip } of planned) {
-          if (skip) continue;
-          const keyArg = asArg(r[0] ?? null);
+        // 写入中途失败（网络/命令错误）：仅回滚本次新建的键，不误删 replace 模式原有键
+        for (const keyArg of createdKeys) {
           await raw.sendCommand(['DEL', keyArg]).catch(() => {});
           await raw.sendCommand(['SREM', idxOf(table.name), keyArg]).catch(() => {});
         }
@@ -462,7 +480,8 @@ async function openRaw(rc: ResolvedConnection): Promise<RedisRawClient> {
     },
     socket: {
       connectTimeout: 5000,
-      reconnectStrategy: (retries: number) => Math.min(retries * 50, 2000),
+      reconnectStrategy: (retries: number) =>
+        retries >= 5 ? new Error('Redis 连接重试超限（5次）') : Math.min(retries * 100, 1000),
     },
   });
   // EventEmitter 异常会绕过编排层 try/catch 直接崩宿主进程，必须显式吞掉

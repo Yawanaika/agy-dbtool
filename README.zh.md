@@ -4,7 +4,7 @@
 
 [![npm version](https://img.shields.io/npm/v/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
 [![npm downloads](https://img.shields.io/npm/dm/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 [![M8ven_Score](https://m8ven.ai/badge/mcp/yawanaika/agy-dbtool)](https://m8ven.ai/mcp/yawanaika/agy-dbtool?s=readme)
@@ -91,12 +91,13 @@ node bin/cli.mjs install --link
 
 ### 1. 原生 MCP 服务端（`agy-dbtool_dbtool`）
 
-对模型仅暴露 **2 个工具**，保持低上下文开销、无工具选择歧义：
+对模型暴露 **3 个读写分离的原生工具**，内置 Zod 严格入参校验、完整 MCP 工具注解（`readOnlyHint` / `destructiveHint`）与 64 KiB UTF-8 安全输出预算控制：
 
-| 工具 | 作用 |
-| :--- | :--- |
-| `db_manager` | 单工具 6 action：`list_connections` / `query` / `execute` / `schema` / `preview` / `run_script` |
-| `open_db_console` | 打开交互式 DB Tool 面板，提供 `aux_pane`（侧边栏）与 `global`（左侧导航全局页）双入口 |
+| 工具 | 注解 | 作用 |
+| :--- | :--- | :--- |
+| `db_query` | `readOnlyHint: true`, `destructiveHint: false` | 只读操作：`list_connections` / `schema` / `preview` / `query`（默认上限 500 行） |
+| `db_execute` | `readOnlyHint: false`, `destructiveHint: true` | 写操作与沙箱脚本（需 `rw` 授权）：`execute` / `run_script` |
+| `open_db_console` | `readOnlyHint: true`, `destructiveHint: false` | 打开交互式 DB Tool 面板，提供 `aux_pane`（侧边栏）与 `global`（左侧导航全局页）双入口 |
 
 另外内置 6 个 App 专用工具（`_meta.ui.visibility: ["app"]`：`app_state`、`app_connections`、`app_grants`、`app_browse`、`app_console`、`app_transfer`），供内置 MCP App 通过标准 MCP 通道直接调用，**无需开放本地 HTTP 端口**，零 CORS/CSRF 暴露面。
 
@@ -110,11 +111,12 @@ node bin/cli.mjs install --link
   - 树形展开（连接 → 库 → Schema → 表/视图）与跨库表名搜索。
   - Navicat 式**多页签**浏览：每个页签独立保存筛选条件、分页与数据，切换不丢状态。
   - 20 种操作符的 AND/OR 筛选构建器（支持取反、区间、列表、空值判断），全部参数化绑定。
-  - 单元格详情栏与 `@` 上下文注入：通过 MCP App `updateModelContext` 一键把 `@database` / `@db` / `@col` / `@row` 上下文附加到对话。
+  - 单元格详情栏支持多行完整展开与一键复制；通过 MCP App `updateModelContext` 支持多条叠加的 `@database` / `@db` / `@col` / `@row` 上下文胶囊注入。
 - **SQL 控制台**：
-  - CodeMirror 6 多标签编辑器，按方言自动切换高亮与表/列元数据补全，支持 `sql-formatter` 一键格式化。
+  - CodeMirror 6 多标签编辑器，支持暗/亮主题自适应高亮、当前库表元数据补全、`Compartment` 无损重配与 `sql-formatter` 一键格式化。
+  - 查询报错与慢查询支持一键 **发送给 AI 诊断**（基于 MCP App `sendMessage`）。
   - 结果三态排序、分页、CSV / JSON 导出与历史回填。
-  - `rw` 授权下支持粘性连接事务（`BEGIN` / `COMMIT` / `ROLLBACK`，空闲 5 分钟自动回滚并记入审计）。
+  - `rw` 授权下支持粘性连接事务（`BEGIN` / `COMMIT` / `ROLLBACK`，关闭页签自动回滚、空闲 5 分钟自动回滚并记入审计）。
   - 支持直接运行受控沙箱脚本（`run_script`）。
 - **跨库数据传输**：
   - 支持 5 种数据库间表级迁移，提供 `insert` / `ignore` / `replace` / `truncate` 四种写入模式。
@@ -123,12 +125,13 @@ node bin/cli.mjs install --link
   - 实时进度轮询、任务取消与按项目隔离的传输历史/日志。
 - **全量审计**：每次操作（含只读查询、写入、待确认与拒绝）均追加写入 `audit.jsonl`，面板支持按结果/危险级别实时筛选。
 
-### 3. 纵深安全模型
+### 3. 纵深安全模型（基于 `agy-plugin-kit` 共享底座）
 
-- **凭据最小暴露**：`secrets.json`、`grants.json`、`transfer-config.json`、`ui-state.json` 均以 `0600` 权限落盘；密码与敏感连接串永不返回给模型或前端 UI。
-- **项目级隔离**：未授权的工作区默认拒绝访问（除非显式授予项目权限或配置全局 `*` 授权）。
-- **危险操作二次确认**：DDL、`DROP` / `TRUNCATE`、无条件 `DELETE`/`UPDATE`、`FLUSHALL`、`dropDatabase` 等高危操作强制返回 `NEEDS_CONFIRMATION` 与一次性 SHA-256 + 作用域绑定的 `challengeId`（5 分钟有效、用后即废），对话与控制台共用同一套闸门，均无法绕过。
-- **脚本沙箱隔离**：`run_script` 在独立子进程 + Node `--permission`（禁用文件系统）+ `node:vm` 中运行，仅注入受限 `db.query` / `db.execute` 句柄，超时 60 秒进程级 `SIGKILL` 强杀。
+- **AES-256-GCM 静态加密凭据库**：`secrets.json` 经 `FileSecretVault` 做 AES-256-GCM 加密落盘（`0600` `.master.key` 或 `AGY_DBTOOL_MASTER_KEY` 环境变量覆盖，并透明兼容迁移旧版明文文件）；`grants.json`、`transfer-config.json`、`ui-state.json` 均以 `0600` 权限原子落盘，密码与敏感连接串永不返回给模型或前端 UI。
+- **项目级与祖先目录隔离**：未授权工作区默认拒绝访问，支持最深祖先目录匹配、精确项目覆盖与可选全局 `*` 回退；MCP Roots 收敛防止跨工作区越权伪造。
+- **词法级 SQL 守卫与一次性危险确认**：内置轻量 SQL 词法分析器，准确区分单/双引号与 PostgreSQL `$tag$...$tag$` 美元引号并保留 MySQL 条件注释（`/*!...*/`）正文，杜绝字面量误报，同时拦截全类型顶层多语句、`ro` 连接的 `SET`/`USE` 提权、SQLite `PRAGMA name(val)` / `PRAGMA name = val`、无 `WHERE` 的 `DELETE`/`UPDATE` 及危险内置函数（`pg_read_file`、`lo_import`、`load_extension`、`COPY ... PROGRAM`）。高危操作强制返回 `NEEDS_CONFIRMATION` 与常时间比对 SHA-256 作用域绑定 `challengeId`（5 分钟有效、用后即废）。
+- **加固脚本沙箱**：`run_script` 运行在独立子进程 + Node `--permission`/`--experimental-permission`（禁文件系统）+ `--max-old-space-size=256` + 零原型 `node:vm`（禁 wasm、沙箱内冻结代理防原型链逃逸）中，绑定独立会话连接并在 60 秒 `SIGKILL` 超时时立即断开连接。
+- **自动脱敏轮转审计**：`audit.jsonl`（`0600` 权限、10 MiB 自动轮转）写入前自动脱敏密码/Token/连接串，并支持按项目倒序过滤尾读。
 
 ---
 
@@ -161,11 +164,11 @@ agy-dbtool/
 Antigravity 运行时默认将数据保存在 `${PLUGIN_DATA}`（通常为 `~/.gemini/antigravity/plugin_data/agy-dbtool`），也可通过 `--data-dir` 或 `AGY_DBTOOL_DATA_DIR` 覆盖：
 
 - `connections.json` — 脱敏连接元数据
-- `secrets.json` (`0600`) — 密码与完整连接串
-- `grants.json` (`0600`) — 项目级与全局 `ro`/`rw` 授权
+- `secrets.json` (`0600`) — AES-256-GCM 静态加密的密码与完整连接串（由 `.master.key` 或 `AGY_DBTOOL_MASTER_KEY` 保护）
+- `grants.json` (`0600`) — 项目级、祖先目录与全局 `ro`/`rw` 授权
 - `transfer-config.json` (`0600`) — 项目级数据传输配置
 - `ui-state.json` (`0600`) — 控制台多标签、历史与语言偏好
-- `audit.jsonl` — 全量操作审计日志
+- `audit.jsonl` (`0600`) — 自动脱敏、10 MiB 轮转的全量操作审计日志
 - `transfer-log.jsonl` — 数据传输过程与历史日志
 
 ---
@@ -190,4 +193,4 @@ npm test            # 运行 Vitest 自动化测试
 ## 致谢与协议
 
 - 架构与交互灵感参考自开源项目 [dsh-db-tool](https://github.com/mengqi1436/dsh-db-tool)，并面向 Antigravity 原生插件体系与 SEP-1865 MCP App 协议进行了全面重构。
-- 本项目基于 [MIT License](LICENSE) 开源。
+- 本项目基于 [MIT + No Capture License (MITNC-1.1)](LICENSE)（`SPDX: LicenseRef-MITNC-1.1`）发布。

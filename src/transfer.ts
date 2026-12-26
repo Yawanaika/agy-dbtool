@@ -117,6 +117,22 @@ function isSingleWriterTarget(kind: ResolvedConnection['meta']['kind']): boolean
   return kind === 'sqlite';
 }
 
+/** 计算均匀分片采样偏移量（避免 i * batchSize 在大表上导致末分片严重倾斜） */
+export function computeShardOffsets(
+  totalRows: number,
+  batchSize: number,
+  maxShards = MAX_SHARDS,
+): number[] {
+  const safeBatch = Math.max(1, Math.floor(batchSize));
+  const shardCount = Math.min(Math.max(1, Math.ceil(totalRows / safeBatch)), maxShards);
+  if (shardCount <= 1) return [];
+  const offsets: number[] = [];
+  for (let i = 1; i < shardCount; i += 1) {
+    offsets.push(Math.floor((i * totalRows) / shardCount));
+  }
+  return offsets;
+}
+
 export function startTransferTask(
   source: ResolvedConnection,
   target: ResolvedConnection,
@@ -189,20 +205,20 @@ export function startTransferTask(
     resolveFinished?.(snapshot());
   };
 
-  /** 分片切块：按 batchSize 采样边界键 -> [lo, hi) 区间清单（探测查询 <= 分片数） */
+  /** 分片切块：按总行数均匀采样边界键 -> [lo, hi) 区间清单（探测查询 <= 分片数） */
   async function planShards(
     reader: TransferReader,
     table: string,
     column: string,
     totalRows: number,
   ): Promise<Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }>> {
-    const shardCount = Math.min(Math.max(1, Math.ceil(totalRows / batchSize)), MAX_SHARDS);
-    if (shardCount <= 1 || !reader.keyAt) return [{ lo: null, hi: null, index: 0 }];
+    const offsets = computeShardOffsets(totalRows, batchSize, MAX_SHARDS);
+    if (offsets.length === 0 || !reader.keyAt) return [{ lo: null, hi: null, index: 0 }];
     const bounds: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> = [];
     let prev: TransferCell | null = null;
-    for (let i = 1; i < shardCount; i++) {
+    for (const offset of offsets) {
       if (cancelled) break;
-      const key = await reader.keyAt(table, column, i * batchSize);
+      const key = await reader.keyAt(table, column, offset);
       if (key === null) break; // 边界越界（实际行数少于估计）：提前收口
       if (prev !== null && String(key) === String(prev)) continue; // 键重复（同值多行）：跳过空区间
       bounds.push({ lo: prev, hi: key, index: bounds.length });
@@ -635,13 +651,14 @@ export function startTransferTask(
   }
 
   /** 清空趟（仅 truncate 模式）：按删除序（子表先行）整批清空，父表清空时引用它的
-   *  选择集内子表已先清空，DELETE/TRUNCATE 不再被子表数据拦截 */
+   *  选择集内子表已先清空，DELETE/TRUNCATE 不再被子表数据拦截；表不存在或已被覆盖删除时直接跳过。 */
   async function runClearPass(gate: Gating, failed: Set<string>): Promise<void> {
-    if (opts.writeMode !== 'truncate' || gate.writer.beforeLoad === undefined) return;
+    if (opts.writeMode !== 'truncate' || opts.overwriteStructure || gate.writer.beforeLoad === undefined) return;
     for (const name of gate.plan.dropOrder) {
       if (cancelled) return;
       if (failed.has(edgeKey(name))) continue;
       try {
+        if (!(await gate.writer.tableExists(name))) continue;
         await gate.writer.beforeLoad(name);
         cleared.add(name);
       } catch (e) {
@@ -723,9 +740,12 @@ export function startTransferTask(
     }
     const failed = new Set<string>();
     try {
-      await runDropPass(gate, failed);
-      await runClearPass(gate, failed);
-      await gate.writer.close().catch(() => {});
+      try {
+        await runDropPass(gate, failed);
+        await runClearPass(gate, failed);
+      } finally {
+        await gate.writer.close().catch(() => {});
+      }
       await runGatedLoad(gate, failed);
       await runStructurePass();
       finish();

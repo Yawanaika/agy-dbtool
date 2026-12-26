@@ -13,7 +13,16 @@ export const SUPPORTED_DB_KINDS: readonly DbKind[] = [
 
 export type AccessMode = 'ro' | 'rw';
 
-export type NormalizedCell = string | number | null;
+export type NormalizedCell = string | number | boolean | null;
+
+export interface QueryExecOptions {
+  /** 已通过服务层高危操作一次性确认（允许 Redis/MongoDB 放行已确认的高危命令） */
+  confirmed?: boolean;
+  /** 最大返回行数上限（仅 query 生效，SQL 默认 500） */
+  maxRows?: number;
+  /** 单次查询超时毫秒数 */
+  timeoutMs?: number;
+}
 
 export interface QueryResult {
   columns: string[];
@@ -84,8 +93,8 @@ export interface DatabaseAdapter {
   readonly connId: string;
 
   testConnect(): Promise<TestConnectResult>;
-  query(sql: string, params?: unknown[], database?: string): Promise<QueryResult>;
-  execute(statement: string, params?: unknown[], database?: string): Promise<ExecResult>;
+  query(sql: string, params?: unknown[], database?: string, opts?: QueryExecOptions): Promise<QueryResult>;
+  execute(statement: string, params?: unknown[], database?: string, opts?: QueryExecOptions): Promise<ExecResult>;
   listDatabases(): Promise<string[]>;
   listSchemas?(database?: string): Promise<string[]>;
   listTables(database?: string): Promise<TableInfo[]>;

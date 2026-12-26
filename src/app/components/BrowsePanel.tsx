@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
   Database,
   Filter,
   FolderOpen,
+  Maximize2,
+  Minimize2,
   Plus,
   RefreshCw,
   Search,
@@ -108,6 +111,21 @@ export const BrowsePanel: React.FC<Props> = ({
 
   const [tabs, setTabs] = useState<BrowseTab[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string>('');
+  const [cellExpanded, setCellExpanded] = useState<boolean>(false);
+  /** 每页签请求序号，防止快速翻页/筛选响应乱序覆盖最新页数据 */
+  const reqSeqRef = useRef<Record<string, number>>({});
+
+  // 切换工作区/项目时清理树缓存与搜索命中，避免跨项目残留状态
+  useEffect(() => {
+    setExpandedConn({});
+    setDbsByConn({});
+    setExpandedDb({});
+    setSchemasByDb({});
+    setExpandedSchema({});
+    setTablesByLoc({});
+    setTreeLoading({});
+    setSearchHits(null);
+  }, [projectPath]);
 
   // Close tabs whose connection lost authorization
   useEffect(() => {
@@ -130,8 +148,11 @@ export const BrowsePanel: React.FC<Props> = ({
     }
   }, [initialTarget?.connId, initialTarget?.database, initialTarget?.table]);
 
-  const attachRef = async (label: string, token: string) => {
-    const status = await bridge.attachContext(label, token);
+  const attachRef = async (label: string, token: string, description?: string) => {
+    const status = await bridge.attachContext(label, token, {
+      id: token,
+      description: description ?? token,
+    });
     if (status === 'attached') onToast(`${t(locale, 'contextAttached')}: ${label}`);
     else if (status === 'copied') onToast(`${t(locale, 'copiedFallback')}: ${token}`);
     else onToast(token);
@@ -242,6 +263,8 @@ export const BrowsePanel: React.FC<Props> = ({
     pageSize: number,
     appliedFilters: BrowseFilterRow[],
   ) => {
+    const seq = (reqSeqRef.current[tabKey] ?? 0) + 1;
+    reqSeqRef.current[tabKey] = seq;
     setTabs((prev) => prev.map((tb) => (tb.key === tabKey ? { ...tb, loading: true, error: undefined } : tb)));
     const activeFilters = appliedFilters.filter((f) => f.enabled && f.column);
     const offset = page * pageSize;
@@ -274,6 +297,8 @@ export const BrowsePanel: React.FC<Props> = ({
             offset,
             withTotal: true,
           });
+    // 丢弃已过期的旧请求响应，防止快速翻页竞态
+    if (reqSeqRef.current[tabKey] !== seq) return;
     setTabs((prev) =>
       prev.map((tb) =>
         tb.key === tabKey
@@ -295,6 +320,9 @@ export const BrowsePanel: React.FC<Props> = ({
     setActiveTabKey(key);
     const existing = tabs.find((tb) => tb.key === key);
     if (existing) return; // preserve per-tab filters, page & data!
+
+    const seq = (reqSeqRef.current[key] ?? 0) + 1;
+    reqSeqRef.current[key] = seq;
 
     const newTab: BrowseTab = {
       key,
@@ -335,6 +363,8 @@ export const BrowsePanel: React.FC<Props> = ({
         withTotal: true,
       }),
     ]);
+
+    if (reqSeqRef.current[key] !== seq) return;
 
     setTabs((prev) =>
       prev.map((tb) =>
@@ -978,13 +1008,22 @@ export const BrowsePanel: React.FC<Props> = ({
               ) : null}
             </div>
 
-            {/* Cell detail bar + Row @ reference */}
+            {/* Cell detail bar + Row @ reference + Full Expand & Copy */}
             {activeTab.view === 'data' && activeTab.selectedCell && activeTab.data && (
               (() => {
                 const { rowIdx, colIdx } = activeTab.selectedCell;
                 const colName = activeTab.data.columns[colIdx] ?? '';
                 const val = activeTab.data.rows[rowIdx]?.[colIdx];
+                const strVal = val === null || val === undefined ? 'NULL' : String(val);
                 const rowTok = buildRowToken(activeTab, rowIdx);
+                const copyCell = async () => {
+                  try {
+                    await navigator.clipboard.writeText(strVal);
+                    onToast(`${t(locale, 'copied')}: ${colName}`);
+                  } catch {
+                    onToast('Clipboard unavailable');
+                  }
+                };
                 return (
                   <div
                     style={{
@@ -992,32 +1031,90 @@ export const BrowsePanel: React.FC<Props> = ({
                       borderTop: '1px solid var(--border-primary)',
                       background: 'var(--bg-secondary)',
                       display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
+                      flexDirection: 'column',
+                      gap: 6,
                     }}
                   >
-                    <div className="row-flex" style={{ minWidth: 0, flex: 1 }}>
-                      {rowTok && (
-                        <button
-                          className="at-btn"
-                          title={t(locale, 'attachContext')}
-                          onClick={() => void attachRef(`@${activeTab.table}[row ${rowIdx + 1}]`, rowTok)}
-                        >
-                          @
-                        </button>
-                      )}
-                      <strong className="mono">{colName}:</strong>
-                      <span className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {val === null ? 'NULL' : String(val)}
-                      </span>
-                    </div>
-                    <button
-                      className="btn btn-sm"
-                      onClick={() => updateActiveTab((tb) => ({ ...tb, selectedCell: undefined }))}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                      }}
                     >
-                      <X size={11} />
-                    </button>
+                      <div className="row-flex" style={{ minWidth: 0, flex: 1 }}>
+                        {rowTok && (
+                          <button
+                            className="at-btn"
+                            title={t(locale, 'attachContext')}
+                            onClick={() =>
+                              void attachRef(
+                                `@${activeTab.table}[row ${rowIdx + 1}]`,
+                                rowTok,
+                                `${activeTab.connId}/${activeTab.database ? activeTab.database + '/' : ''}${activeTab.table} row ${rowIdx + 1}`,
+                              )
+                            }
+                          >
+                            @
+                          </button>
+                        )}
+                        <strong className="mono">{colName}:</strong>
+                        {!cellExpanded && (
+                          <span
+                            className="mono"
+                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
+                            {strVal}
+                          </span>
+                        )}
+                      </div>
+                      <div className="row-flex" style={{ flexShrink: 0 }}>
+                        <button
+                          className="btn btn-sm"
+                          title={t(locale, 'copy')}
+                          onClick={() => void copyCell()}
+                        >
+                          <Copy size={11} /> {t(locale, 'copy')}
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          title={cellExpanded ? t(locale, 'collapse') : t(locale, 'expand')}
+                          onClick={() => setCellExpanded((v) => !v)}
+                        >
+                          {cellExpanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
+                          {cellExpanded ? t(locale, 'collapse') : t(locale, 'expand')}
+                        </button>
+                        <button
+                          className="btn btn-sm"
+                          onClick={() => {
+                            setCellExpanded(false);
+                            updateActiveTab((tb) => ({ ...tb, selectedCell: undefined }));
+                          }}
+                        >
+                          <X size={11} />
+                        </button>
+                      </div>
+                    </div>
+                    {cellExpanded && (
+                      <pre
+                        className="mono"
+                        style={{
+                          margin: 0,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--border-primary)',
+                          background: 'var(--bg-primary)',
+                          maxHeight: 180,
+                          overflow: 'auto',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        {strVal}
+                      </pre>
+                    )}
                   </div>
                 );
               })()

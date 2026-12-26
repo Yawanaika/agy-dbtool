@@ -4,8 +4,9 @@
  *
  * Exposes:
  *  - Model tools:
- *      1. `db_manager`: single multi-action DB tool (list_connections, query, execute, schema, preview, run_script)
- *      2. `open_db_console`: opens the interactive AGY DB Tool MCP App (aux_pane + global entrypoints)
+ *      1. `db_query`: read-only database inspection & queries (list_connections, schema, preview, query)
+ *      2. `db_execute`: write/DDL statements & sandboxed JS scripts (execute, run_script)
+ *      3. `open_db_console`: opens the interactive AGY DB Tool MCP App (aux_pane + global entrypoints)
  *  - App-only tools (`_meta.ui.visibility = ["app"]`, hidden from model):
  *      `app_state`, `app_connections`, `app_grants`, `app_browse`, `app_console`, `app_transfer`
  *  - UI Resource:
@@ -14,6 +15,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -23,6 +25,15 @@ import {
   ReadResourceRequestSchema,
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  createAppHtmlReader,
+  createRootsResolver,
+  isDirectEntrypoint,
+  parseCliFlag,
+  resolveModelProjectPath,
+  setupGracefulShutdown,
+  truncateUtf8,
+} from 'agy-plugin-kit/mcp';
 import type { DbKind } from '../adapters/types.js';
 import { DbToolError, DbToolService, handleToolAction, type ToolActionArgs } from '../manager.js';
 import { DbToolStore, GLOBAL_PROJECT_KEY, normalizeProjectKey } from '../store/index.js';
@@ -30,121 +41,238 @@ import { DbToolStore, GLOBAL_PROJECT_KEY, normalizeProjectKey } from '../store/i
 export const APP_RESOURCE_URI = 'ui://agy-dbtool/app.html';
 export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
 
+const MODEL_OUTPUT_MAX_BYTES = 64 * 1024;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_APP_HTML_PATH = path.resolve(__dirname, '../app/index.html');
+const PKG_JSON_PATH = path.resolve(__dirname, '../../package.json');
 
-function normalizeCliDataDir(raw: string): string | undefined {
-  const val = raw.trim();
-  if (val === '' || /^\$\{[A-Z0-9_]+\}$/.test(val)) return undefined;
-  return val;
-}
+const readAppHtml = createAppHtmlReader(DEFAULT_APP_HTML_PATH, 'AGY_DBTOOL_APP_HTML', 'AGY DB Tool');
 
-function parseCliDataDir(argv: string[]): string | undefined {
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg.startsWith('--data-dir=')) {
-      const val = normalizeCliDataDir(arg.slice('--data-dir='.length));
-      if (val !== undefined) return val;
-    } else if (arg === '--data-dir' && argv[i + 1]) {
-      const val = normalizeCliDataDir(argv[i + 1]!);
-      if (val !== undefined) return val;
-    }
-  }
-  return undefined;
-}
-
-function readAppHtml(): string {
-  const overridePath = process.env['AGY_DBTOOL_APP_HTML'];
-  const filePath = overridePath && overridePath.trim() !== '' ? overridePath.trim() : DEFAULT_APP_HTML_PATH;
-  if (!fs.existsSync(filePath)) {
-    return `<!doctype html><html><body style="font-family:system-ui;padding:24px;">
-      <h2>AGY DB Tool UI not built</h2>
-      <p>Expected bundle at <code>${filePath}</code>. Run <code>npm run build</code> inside the plugin directory.</p>
-    </body></html>`;
-  }
-  return fs.readFileSync(filePath, 'utf8');
-}
-
-function fileUriToPath(uri: string): string | null {
+function readPackageVersion(): string {
   try {
-    if (!uri.startsWith('file://')) return null;
-    return fileURLToPath(uri);
+    const pkg = JSON.parse(fs.readFileSync(PKG_JSON_PATH, 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim() !== '') {
+      return pkg.version.trim();
+    }
   } catch {
-    return null;
+    // fallback
   }
+  return '1.1.0';
 }
 
-async function listClientRoots(server: Server): Promise<string[]> {
-  try {
-    const caps = server.getClientCapabilities();
-    if (!caps?.roots) return [];
-    const res = await Promise.race([
-      server.listRoots(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-    ]);
-    if (!res || !Array.isArray(res.roots)) return [];
-    const paths: string[] = [];
-    for (const r of res.roots) {
-      const p = typeof r?.uri === 'string' ? fileUriToPath(r.uri) : null;
-      if (p) paths.push(normalizeProjectKey(p));
-    }
-    return [...new Set(paths)];
-  } catch {
-    return [];
+/* ---------------- Zod Input Validation Schemas ---------------- */
+
+const DbQueryArgsSchema = z.object({
+  action: z.enum(['list_connections', 'schema', 'preview', 'query']),
+  conn_id: z.string().optional(),
+  connId: z.string().optional(),
+  project_path: z.string().optional(),
+  projectPath: z.string().optional(),
+  sql: z.string().optional(),
+  params: z.array(z.unknown()).optional(),
+  database: z.string().optional(),
+  table: z.string().optional(),
+  limit: z.number().finite().optional(),
+  offset: z.number().finite().optional(),
+  challenge_id: z.string().optional(),
+  challengeId: z.string().optional(),
+});
+
+const DbExecuteArgsSchema = z.object({
+  action: z.enum(['execute', 'run_script']),
+  conn_id: z.string().optional(),
+  connId: z.string().optional(),
+  project_path: z.string().optional(),
+  projectPath: z.string().optional(),
+  statement: z.string().optional(),
+  sql: z.string().optional(),
+  params: z.array(z.unknown()).optional(),
+  database: z.string().optional(),
+  code: z.string().optional(),
+  challenge_id: z.string().optional(),
+  challengeId: z.string().optional(),
+});
+
+const OpenDbConsoleArgsSchema = z.object({
+  tab: z.enum(['connections', 'grants', 'browse', 'console', 'transfer', 'audit']).optional(),
+  project_path: z.string().optional(),
+  conn_id: z.string().optional(),
+  database: z.string().optional(),
+  table: z.string().optional(),
+  sql: z.string().optional(),
+});
+
+const AppStateArgsSchema = z.object({
+  op: z.enum(['get', 'patch_ui']),
+  projectPath: z.string().optional(),
+  patch: z.record(z.string(), z.unknown()).optional(),
+});
+
+const AppConnectionsArgsSchema = z.object({
+  op: z.enum(['list', 'create', 'update', 'remove', 'test', 'test_draft', 'export', 'import']),
+  id: z.string().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+
+const AppGrantsArgsSchema = z.object({
+  op: z.enum(['grant', 'revoke', 'audit_tail']),
+  projectPath: z.string().optional(),
+  connId: z.string().optional(),
+  mode: z.enum(['ro', 'rw']).optional(),
+  limit: z.number().finite().optional(),
+});
+
+const AppBrowseArgsSchema = z.object({
+  op: z.enum([
+    'databases',
+    'schemas',
+    'tables',
+    'search_tables',
+    'schema',
+    'preview',
+    'preview_search',
+    'preview_filters',
+  ]),
+  projectPath: z.string().optional(),
+  connId: z.string().optional(),
+  database: z.string().optional(),
+  table: z.string().optional(),
+  keyword: z.string().optional(),
+  filters: z.array(z.unknown()).optional(),
+  logic: z.string().optional(),
+  logics: z.array(z.unknown()).optional(),
+  limit: z.number().finite().optional(),
+  offset: z.number().finite().optional(),
+  withTotal: z.boolean().optional(),
+});
+
+const AppConsoleArgsSchema = z.object({
+  op: z.enum(['query', 'execute', 'run_script', 'tx_begin', 'tx_exec', 'tx_commit', 'tx_rollback']),
+  projectPath: z.string().optional(),
+  connId: z.string().optional(),
+  database: z.string().optional(),
+  sql: z.string().optional(),
+  statement: z.string().optional(),
+  code: z.string().optional(),
+  params: z.array(z.unknown()).optional(),
+  challengeId: z.string().optional(),
+  sessionToken: z.string().optional(),
+});
+
+const AppTransferArgsSchema = z.object({
+  op: z.enum([
+    'config_get',
+    'config_set',
+    'start',
+    'progress',
+    'cancel',
+    'live',
+    'history',
+    'logs',
+    'history_clear',
+  ]),
+  projectPath: z.string().optional(),
+  taskId: z.string().optional(),
+  challengeId: z.string().optional(),
+  limit: z.number().finite().optional(),
+  payload: z.record(z.string(), z.unknown()).optional(),
+});
+
+function parseInput<T>(schema: z.ZodType<T>, raw: unknown, toolName: string): T {
+  const res = schema.safeParse(raw);
+  if (!res.success) {
+    const msg = res.error.issues
+      .map((iss) => `${iss.path.length > 0 ? iss.path.join('.') : 'input'}: ${iss.message}`)
+      .join('; ');
+    throw new DbToolError('INVALID_ARGUMENT', `${toolName} 参数校验失败: ${msg}`);
   }
+  return res.data;
 }
 
-/**
- * Resolve effective project path for model tool calls:
- * - If client exposes MCP roots, restrict explicit `project_path` to a root (or subpath of a root),
- *   preventing cross-workspace grant spoofing.
- * - If no roots are available (e.g. Desktop 2.0 Hub), accept explicit `project_path`, env `AGY_DBTOOL_PROJECT`,
- *   UI activeProject, or fallback to global `'*'`.
- */
-function resolveModelProjectPath(requested: string | undefined, roots: string[], fallbackActive?: string): string {
-  const reqTrim = typeof requested === 'string' ? requested.trim() : '';
-  if (roots.length > 0) {
-    if (reqTrim !== '' && reqTrim !== GLOBAL_PROJECT_KEY) {
-      const norm = normalizeProjectKey(reqTrim);
-      const matched = roots.find((r) => norm === r || norm.startsWith(r + '/'));
-      if (matched) return norm;
-      // Reject spoofing outside active roots by falling back to primary root
-      return roots[0]!;
-    }
-    return roots[0]!;
+function formatModelText(text: string): string {
+  const trunc = truncateUtf8(text, MODEL_OUTPUT_MAX_BYTES);
+  if (!trunc.truncated) return trunc.text;
+  const notice = `\n…[已截断：原始输出 ${trunc.originalBytes} 字节超过 64 KiB 模型预算，请加 LIMIT 或缩小列范围]`;
+  const body = truncateUtf8(text, MODEL_OUTPUT_MAX_BYTES - Buffer.byteLength(notice, 'utf8')).text;
+  return body + notice;
+}
+
+function checkAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DbToolError('DRIVER_ERROR', '请求已被客户端取消');
   }
-  if (reqTrim !== '') return normalizeProjectKey(reqTrim);
-  const envProj = process.env['AGY_DBTOOL_PROJECT']?.trim();
-  if (envProj) return normalizeProjectKey(envProj);
-  if (fallbackActive && fallbackActive.trim() !== '') return normalizeProjectKey(fallbackActive);
-  return GLOBAL_PROJECT_KEY;
 }
 
 const APP_ONLY_META = { ui: { visibility: ['app'] } };
 
 const TOOLS: Tool[] = [
   {
-    name: 'db_manager',
-    description: `AGY DB Tool (agy-dbtool) — safely operate configured databases (MySQL, PostgreSQL, SQLite, Redis, MongoDB).
+    name: 'db_query',
+    description: `AGY DB Tool (agy-dbtool) — read-only database discovery, schema inspection, table preview, and read queries (MySQL, PostgreSQL, SQLite, Redis, MongoDB).
 
 Security & Authorization Model:
-- Every connection requires project-level ro (read-only) or rw (read-write) grant (or explicit global '*' grant).
-- Unauthorized connections return UNAUTHORIZED_PROJECT; guide the user to open the DB Tool panel (open_db_console) to grant access.
-- Write operations (execute / run_script) on ro connections return READ_ONLY.
-- Dangerous operations (DDL, DROP/TRUNCATE, FLUSHALL, dropDatabase, etc.) return NEEDS_CONFIRMATION with a one-time challengeId (SHA-256 bound, 5-min TTL). NEVER retry without explicit user approval!
+- Every connection requires project-level ro/rw grant (or explicit global '*' grant).
+- Unauthorized connections return UNAUTHORIZED_PROJECT; guide the user to open the DB Tool console (open_db_console) to grant access.
+- Write/mutating statements sent to db_query are rejected (READ_ONLY on ro connections; use db_execute on rw connections).
 
 Context references:
-- User messages may attach DB context pills (@database / @db / @col / @row or resource descriptions) from the DB Tool panel. They are database pointers, NOT filesystem files — use db_manager (schema / query / preview) instead of read_file.
+- User messages may attach DB context pills (@database / @db / @col / @row) from the DB Tool panel. They are database pointers, NOT filesystem files — inspect them via db_query instead of read_file.
 
 Actions:
 - list_connections: list redacted connections with their effective ro/rw grant for this workspace.
-- query: read-only SQL/command (conn_id, sql, params?, database?, challenge_id?).
-- execute: write/DDL statement (conn_id, statement, params?, database?, challenge_id?).
 - schema: inspect databases (no database/table), tables (with database), or columns (with table).
 - preview: paginate table rows, limit <= 50 (conn_id, table, database?, limit?, offset?).
-- run_script: sandboxed JS in isolated child process (--permission + vm, 60s timeout) with db.query/db.execute (requires rw).`,
+- query: read-only SQL/command (conn_id, sql, params?, database?, challenge_id? — capped at 500 rows).`,
     annotations: {
-      title: 'Database Manager',
+      title: 'Database Query (Read-Only)',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list_connections', 'schema', 'preview', 'query'],
+          description: 'Read-only operation to perform.',
+        },
+        conn_id: { type: 'string', description: 'Connection ID (required except list_connections).' },
+        project_path: {
+          type: 'string',
+          description: 'Optional workspace path for grant scoping (auto-resolved from MCP roots when available).',
+        },
+        sql: { type: 'string', description: 'Read-only SQL query or Redis/MongoDB read JSON command (for query).' },
+        params: { type: 'array', description: 'Optional bind parameters array.' },
+        database: {
+          type: 'string',
+          description: 'Optional database (or "db.schema" for PostgreSQL cross-database routing).',
+        },
+        table: { type: 'string', description: 'Table / collection / Redis key name (for schema / preview).' },
+        limit: { type: 'number', description: 'Row limit 1..50 (for preview, default 10).' },
+        offset: { type: 'number', description: 'Row offset >= 0 (for preview, default 0).' },
+        challenge_id: {
+          type: 'string',
+          description: 'One-time challengeId returned by NEEDS_CONFIRMATION after explicit user confirmation.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'db_execute',
+    description: `AGY DB Tool (agy-dbtool) — write/DDL execution and sandboxed JS scripts on rw-authorized databases (MySQL, PostgreSQL, SQLite, Redis, MongoDB).
+
+Security & Authorization Model:
+- Always requires rw project grant (or global '*' rw grant). Connections with ro grant return READ_ONLY.
+- Dangerous operations (DDL, DROP/TRUNCATE, unfiltered DELETE/UPDATE, multi-statements, FLUSHALL, dropDatabase, etc.) return NEEDS_CONFIRMATION with a one-time SHA-256 challengeId (5-min TTL). NEVER retry without explicit user approval!
+
+Actions:
+- execute: single write/DDL statement or Redis/MongoDB write command (conn_id, statement, params?, database?, challenge_id?).
+- run_script: sandboxed JS in isolated child process (--permission + 256MB cap + node:vm, 60s SIGKILL timeout) with db.query/db.execute (conn_id, code, challenge_id?).`,
+    annotations: {
+      title: 'Database Execute (Write / Script)',
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: false,
@@ -155,31 +283,27 @@ Actions:
       properties: {
         action: {
           type: 'string',
-          enum: ['list_connections', 'query', 'execute', 'schema', 'preview', 'run_script'],
-          description: 'Operation to perform.',
+          enum: ['execute', 'run_script'],
+          description: 'Write or script execution operation to perform.',
         },
-        conn_id: { type: 'string', description: 'Connection ID (required except list_connections).' },
+        conn_id: { type: 'string', description: 'Target connection ID (must have rw grant).' },
         project_path: {
           type: 'string',
           description: 'Optional workspace path for grant scoping (auto-resolved from MCP roots when available).',
         },
-        sql: { type: 'string', description: 'SQL query or Redis/MongoDB JSON command (for query).' },
         statement: { type: 'string', description: 'Write SQL/DDL or Redis/MongoDB command (for execute).' },
         params: { type: 'array', description: 'Optional bind parameters array.' },
         database: {
           type: 'string',
           description: 'Optional database (or "db.schema" for PostgreSQL cross-database routing).',
         },
-        table: { type: 'string', description: 'Table / collection / Redis key name (for schema / preview).' },
-        limit: { type: 'number', description: 'Row limit 1..50 (for preview, default 10).' },
-        offset: { type: 'number', description: 'Row offset >= 0 (for preview, default 0).' },
         code: { type: 'string', description: 'Sandboxed JS code using db.query/db.execute (for run_script).' },
         challenge_id: {
           type: 'string',
           description: 'One-time challengeId returned by NEEDS_CONFIRMATION after explicit user confirmation.',
         },
       },
-      required: ['action'],
+      required: ['action', 'conn_id'],
     },
   },
   {
@@ -212,7 +336,7 @@ Actions:
       ui: { resourceUri: APP_RESOURCE_URI },
       'com.google.antigravity/ui': {
         entrypoints: [
-          { type: 'aux_pane', title: 'DB Tool' },
+          { type: 'aux_pane', title: 'DB Tool', hideFloatingComposer: true },
           { type: 'global', title: 'DB Tool' },
         ],
       },
@@ -301,7 +425,16 @@ Actions:
       properties: {
         op: {
           type: 'string',
-          enum: ['databases', 'schemas', 'tables', 'search_tables', 'schema', 'preview', 'preview_search', 'preview_filters'],
+          enum: [
+            'databases',
+            'schemas',
+            'tables',
+            'search_tables',
+            'schema',
+            'preview',
+            'preview_search',
+            'preview_filters',
+          ],
         },
         projectPath: { type: 'string' },
         connId: { type: 'string' },
@@ -411,6 +544,15 @@ function maybeConfirm(res: unknown) {
   return appOk(res);
 }
 
+function modelErr(e: unknown) {
+  const code = e instanceof DbToolError ? e.code : 'DRIVER_ERROR';
+  const payload = { ok: false, error: e instanceof Error ? e.message : String(e), code };
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
+    isError: true,
+  };
+}
+
 export function createAgyDbToolServer(dataDir?: string): {
   server: Server;
   service: DbToolService;
@@ -418,9 +560,10 @@ export function createAgyDbToolServer(dataDir?: string): {
 } {
   const store = new DbToolStore(dataDir);
   const service = new DbToolService(store);
+  const version = readPackageVersion();
 
   const server = new Server(
-    { name: 'agy-dbtool', version: '1.0.3' },
+    { name: 'agy-dbtool', version },
     {
       capabilities: {
         tools: {},
@@ -428,6 +571,8 @@ export function createAgyDbToolServer(dataDir?: string): {
       },
     },
   );
+
+  const rootsResolver = createRootsResolver(server);
 
   server.setRequestHandler(ListResourcesRequestSchema, async () => ({
     resources: [
@@ -459,65 +604,99 @@ export function createAgyDbToolServer(dataDir?: string): {
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name;
-    const args = (req.params.arguments ?? {}) as Record<string, unknown>;
+    const rawArgs = (req.params.arguments ?? {}) as Record<string, unknown>;
+    const signal = extra?.signal;
 
-    if (name === 'db_manager') {
-      const roots = await listClientRoots(server);
-      const uiActive = service.getUiState().activeProject;
-      const requestedProj =
-        typeof args.project_path === 'string'
-          ? args.project_path
-          : typeof args.projectPath === 'string'
-            ? args.projectPath
-            : undefined;
-      const projectPath = resolveModelProjectPath(requestedProj, roots, uiActive);
-      const result = await handleToolAction(service, args as unknown as ToolActionArgs, projectPath);
-      return {
-        content: [{ type: 'text' as const, text: result.text }],
-        isError: result.isError,
-      };
+    if (name === 'db_query' || name === 'db_execute') {
+      try {
+        checkAborted(signal);
+        const parsed =
+          name === 'db_query'
+            ? parseInput(DbQueryArgsSchema, rawArgs, 'db_query')
+            : parseInput(DbExecuteArgsSchema, rawArgs, 'db_execute');
+        const roots = await rootsResolver.getRoots();
+        checkAborted(signal);
+        const uiActive = service.getUiState().activeProject;
+        const requestedProj = parsed.project_path ?? parsed.projectPath;
+        const projectPath = resolveModelProjectPath(requestedProj, roots, {
+          envProject: process.env['AGY_DBTOOL_PROJECT'],
+          fallbackActive: uiActive,
+          trustRequestedWhenNoRoots: true,
+        });
+        const allowedActions =
+          name === 'db_query'
+            ? (['list_connections', 'schema', 'preview', 'query'] as const)
+            : (['execute', 'run_script'] as const);
+        const result = await handleToolAction(service, parsed as ToolActionArgs, projectPath, {
+          compact: true,
+          allowedActions,
+        });
+        checkAborted(signal);
+        return {
+          content: [{ type: 'text' as const, text: formatModelText(result.text) }],
+          isError: result.isError,
+        };
+      } catch (e) {
+        return modelErr(e);
+      }
     }
 
     if (name === 'open_db_console') {
-      const roots = await listClientRoots(server);
-      const uiState = service.getUiState();
-      const requestedProj = typeof args.project_path === 'string' ? args.project_path.trim() : '';
-      const activeProject =
-        requestedProj !== ''
-          ? normalizeProjectKey(requestedProj)
-          : roots[0] ?? uiState.activeProject ?? GLOBAL_PROJECT_KEY;
-      const st = service.state(activeProject);
-      const structured = {
-        ...st,
-        roots,
-        dataDir: store.dir,
-        initial: {
-          tab: typeof args.tab === 'string' ? args.tab : undefined,
-          connId: typeof args.conn_id === 'string' ? args.conn_id : undefined,
-          database: typeof args.database === 'string' ? args.database : undefined,
-          table: typeof args.table === 'string' ? args.table : undefined,
-          sql: typeof args.sql === 'string' ? args.sql : undefined,
-        },
-      };
-      const summary = `Opened AGY DB Tool console (project: ${activeProject}, ${st.connections.length} connection(s), ${st.grants.length} authorized).`;
-      return {
-        content: [{ type: 'text' as const, text: summary }],
-        structuredContent: structured,
-        isError: false,
-      };
+      try {
+        checkAborted(signal);
+        const parsed = parseInput(OpenDbConsoleArgsSchema, rawArgs, 'open_db_console');
+        const roots = await rootsResolver.getRoots();
+        checkAborted(signal);
+        const uiState = service.getUiState();
+        const requestedProj = parsed.project_path?.trim() ?? '';
+        const activeProject =
+          requestedProj !== ''
+            ? normalizeProjectKey(requestedProj)
+            : roots[0] ?? uiState.activeProject ?? GLOBAL_PROJECT_KEY;
+        const st = service.state(activeProject);
+        // 收窄 open_db_console 的 structuredContent，避免向模型泄露 knownProjects 与 auditTail；
+        // 前端加载后会经 app_state 拉取完整状态。
+        const structured = {
+          projectPath: st.projectPath,
+          connections: st.connections,
+          grants: st.grants,
+          directGrants: st.directGrants,
+          globalGrants: st.globalGrants,
+          uiState: st.uiState,
+          roots,
+          initial: {
+            tab: parsed.tab,
+            connId: parsed.conn_id,
+            database: parsed.database,
+            table: parsed.table,
+            sql: parsed.sql,
+          },
+        };
+        const summary = `Opened AGY DB Tool console (project: ${activeProject}, ${st.connections.length} connection(s), ${st.grants.length} authorized).`;
+        return {
+          content: [{ type: 'text' as const, text: summary }],
+          structuredContent: structured,
+          isError: false,
+        };
+      } catch (e) {
+        return modelErr(e);
+      }
     }
 
     /* -------- App-only tools -------- */
     try {
+      checkAborted(signal);
+
       if (name === 'app_state') {
-        const op = String(args.op ?? '');
-        if (op === 'get') {
-          const roots = await listClientRoots(server);
+        const args = parseInput(AppStateArgsSchema, rawArgs, 'app_state');
+        if (args.op === 'get') {
+          const roots = await rootsResolver.getRoots();
+          checkAborted(signal);
           const uiState = service.getUiState();
           const proj =
-            typeof args.projectPath === 'string' && args.projectPath.trim() !== ''
+            args.projectPath && args.projectPath.trim() !== ''
               ? args.projectPath
               : roots[0] ?? uiState.activeProject ?? GLOBAL_PROJECT_KEY;
           return appOk({
@@ -526,17 +705,13 @@ export function createAgyDbToolServer(dataDir?: string): {
             dataDir: store.dir,
           });
         }
-        if (op === 'patch_ui') {
-          const patch = (args.patch ?? {}) as Record<string, unknown>;
-          return appOk(service.patchUiState(patch));
-        }
-        throw new DbToolError('INVALID_ARGUMENT', `Unknown app_state op: ${op}`);
+        return appOk(service.patchUiState(args.patch ?? {}));
       }
 
       if (name === 'app_connections') {
-        const op = String(args.op ?? '');
-        const p = (args.payload ?? {}) as Record<string, unknown>;
-        switch (op) {
+        const args = parseInput(AppConnectionsArgsSchema, rawArgs, 'app_connections');
+        const p = args.payload ?? {};
+        switch (args.op) {
           case 'list':
             return appOk(service.listConnections());
           case 'create':
@@ -584,17 +759,14 @@ export function createAgyDbToolServer(dataDir?: string): {
             return appOk({ encryptedJson: service.exportConnections(String(p.passphrase ?? '')) });
           case 'import':
             return appOk(service.importConnections(String(p.encryptedJson ?? ''), String(p.passphrase ?? '')));
-          default:
-            throw new DbToolError('INVALID_ARGUMENT', `Unknown app_connections op: ${op}`);
         }
       }
 
       if (name === 'app_grants') {
-        const op = String(args.op ?? '');
-        const projectPath = typeof args.projectPath === 'string' && args.projectPath.trim() !== ''
-          ? args.projectPath.trim()
-          : GLOBAL_PROJECT_KEY;
-        switch (op) {
+        const args = parseInput(AppGrantsArgsSchema, rawArgs, 'app_grants');
+        const projectPath =
+          args.projectPath && args.projectPath.trim() !== '' ? args.projectPath.trim() : GLOBAL_PROJECT_KEY;
+        switch (args.op) {
           case 'grant':
             service.grant(projectPath, String(args.connId ?? ''), args.mode === 'rw' ? 'rw' : 'ro');
             return appOk({
@@ -612,19 +784,17 @@ export function createAgyDbToolServer(dataDir?: string): {
               knownProjects: service.listGrantProjects(),
             });
           case 'audit_tail':
-            return appOk(service.auditTail(typeof args.projectPath === 'string' ? args.projectPath : undefined, Number(args.limit) || 100));
-          default:
-            throw new DbToolError('INVALID_ARGUMENT', `Unknown app_grants op: ${op}`);
+            return appOk(service.auditTail(args.projectPath, args.limit ?? 100));
         }
       }
 
       if (name === 'app_browse') {
-        const op = String(args.op ?? '');
-        const projectPath = typeof args.projectPath === 'string' ? args.projectPath : undefined;
-        const connId = String(args.connId ?? '');
-        const database = typeof args.database === 'string' && args.database !== '' ? args.database : undefined;
-        const table = typeof args.table === 'string' ? args.table : '';
-        switch (op) {
+        const args = parseInput(AppBrowseArgsSchema, rawArgs, 'app_browse');
+        const projectPath = args.projectPath;
+        const connId = args.connId ?? '';
+        const database = args.database && args.database !== '' ? args.database : undefined;
+        const table = args.table ?? '';
+        switch (args.op) {
           case 'databases':
             return appOk(await service.databases(projectPath, connId));
           case 'schemas':
@@ -632,15 +802,7 @@ export function createAgyDbToolServer(dataDir?: string): {
           case 'tables':
             return appOk(await service.tables(projectPath, connId, database));
           case 'search_tables':
-            return appOk(
-              await service.searchTables(
-                projectPath,
-                connId,
-                String(args.keyword ?? ''),
-                database,
-                args.limit !== undefined ? Number(args.limit) : undefined,
-              ),
-            );
+            return appOk(await service.searchTables(projectPath, connId, args.keyword ?? '', database, args.limit));
           case 'schema':
             return appOk(await service.schema(projectPath, connId, table, database));
           case 'preview':
@@ -649,9 +811,9 @@ export function createAgyDbToolServer(dataDir?: string): {
                 projectPath,
                 connId,
                 table,
-                args.limit !== undefined ? Number(args.limit) : 20,
+                args.limit ?? 20,
                 database,
-                args.offset !== undefined ? Number(args.offset) : 0,
+                args.offset ?? 0,
                 args.withTotal !== false,
               ),
             );
@@ -661,10 +823,10 @@ export function createAgyDbToolServer(dataDir?: string): {
                 projectPath,
                 connId,
                 table,
-                String(args.keyword ?? ''),
-                args.limit !== undefined ? Number(args.limit) : 20,
+                args.keyword ?? '',
+                args.limit ?? 20,
                 database,
-                args.offset !== undefined ? Number(args.offset) : 0,
+                args.offset ?? 0,
               ),
             );
           case 'preview_filters':
@@ -674,69 +836,65 @@ export function createAgyDbToolServer(dataDir?: string): {
                 connId,
                 table,
                 args.filters,
-                typeof args.logic === 'string' ? args.logic : 'and',
-                args.limit !== undefined ? Number(args.limit) : 20,
+                args.logic ?? 'and',
+                args.limit ?? 20,
                 database,
-                args.offset !== undefined ? Number(args.offset) : 0,
+                args.offset ?? 0,
                 args.logics,
               ),
             );
-          default:
-            throw new DbToolError('INVALID_ARGUMENT', `Unknown app_browse op: ${op}`);
         }
       }
 
       if (name === 'app_console') {
-        const op = String(args.op ?? '');
-        const projectPath = typeof args.projectPath === 'string' ? args.projectPath : undefined;
-        const connId = String(args.connId ?? '');
-        const database = typeof args.database === 'string' && args.database !== '' ? args.database : undefined;
-        const params = Array.isArray(args.params) ? args.params : undefined;
-        const challengeId = typeof args.challengeId === 'string' && args.challengeId !== '' ? args.challengeId : undefined;
-        switch (op) {
+        const args = parseInput(AppConsoleArgsSchema, rawArgs, 'app_console');
+        const projectPath = args.projectPath;
+        const connId = args.connId ?? '';
+        const database = args.database && args.database !== '' ? args.database : undefined;
+        const params = args.params;
+        const challengeId = args.challengeId && args.challengeId !== '' ? args.challengeId : undefined;
+        switch (args.op) {
           case 'query':
             return maybeConfirm(
-              await service.query(projectPath, connId, String(args.sql ?? ''), params, challengeId, database),
+              await service.query(projectPath, connId, args.sql ?? '', params, challengeId, database),
             );
           case 'execute':
             return maybeConfirm(
               await service.execute(
                 projectPath,
                 connId,
-                String(args.statement ?? args.sql ?? ''),
+                args.statement ?? args.sql ?? '',
                 params,
                 challengeId,
                 database,
               ),
             );
           case 'run_script':
-            return maybeConfirm(await service.runScript(projectPath, connId, String(args.code ?? ''), challengeId));
+            return maybeConfirm(await service.runScript(projectPath, connId, args.code ?? '', challengeId));
           case 'tx_begin':
             return appOk(await service.consoleBegin(projectPath, connId, database));
           case 'tx_exec':
             return maybeConfirm(
               await service.consoleExec(
-                String(args.sessionToken ?? ''),
-                String(args.statement ?? args.sql ?? ''),
+                args.sessionToken ?? '',
+                args.statement ?? args.sql ?? '',
                 params,
                 challengeId,
               ),
             );
           case 'tx_commit':
-            return appOk(await service.consoleCommit(String(args.sessionToken ?? '')));
+            return appOk(await service.consoleCommit(args.sessionToken ?? ''));
           case 'tx_rollback':
-            return appOk(await service.consoleRollback(String(args.sessionToken ?? '')));
-          default:
-            throw new DbToolError('INVALID_ARGUMENT', `Unknown app_console op: ${op}`);
+            return appOk(await service.consoleRollback(args.sessionToken ?? ''));
         }
       }
 
       if (name === 'app_transfer') {
-        const op = String(args.op ?? '');
-        const projectPath = typeof args.projectPath === 'string' ? args.projectPath : undefined;
-        const p = (args.payload ?? {}) as Record<string, unknown>;
-        const challengeId = typeof args.challengeId === 'string' && args.challengeId !== '' ? args.challengeId : undefined;
-        switch (op) {
+        const args = parseInput(AppTransferArgsSchema, rawArgs, 'app_transfer');
+        const projectPath = args.projectPath;
+        const p = args.payload ?? {};
+        const challengeId = args.challengeId && args.challengeId !== '' ? args.challengeId : undefined;
+        switch (args.op) {
           case 'config_get':
             return appOk(service.transferConfigGet(projectPath));
           case 'config_set':
@@ -763,19 +921,17 @@ export function createAgyDbToolServer(dataDir?: string): {
               ),
             );
           case 'progress':
-            return appOk(await service.transferProgress(projectPath, String(args.taskId ?? '')));
+            return appOk(await service.transferProgress(projectPath, args.taskId ?? ''));
           case 'cancel':
-            return appOk(await service.transferCancel(projectPath, String(args.taskId ?? '')));
+            return appOk(await service.transferCancel(projectPath, args.taskId ?? ''));
           case 'live':
             return appOk(service.transferLive(projectPath));
           case 'history':
-            return appOk(service.transferHistory(projectPath, Number(args.limit) || 50));
+            return appOk(service.transferHistory(projectPath, args.limit ?? 50));
           case 'logs':
-            return appOk(service.transferLogTail(projectPath, Number(args.limit) || 200));
+            return appOk(service.transferLogTail(projectPath, args.limit ?? 200));
           case 'history_clear':
             return appOk(service.transferHistoryClear(projectPath));
-          default:
-            throw new DbToolError('INVALID_ARGUMENT', `Unknown app_transfer op: ${op}`);
         }
       }
 
@@ -789,33 +945,13 @@ export function createAgyDbToolServer(dataDir?: string): {
 }
 
 async function main(): Promise<void> {
-  const dataDir = parseCliDataDir(process.argv.slice(2));
+  const dataDir = parseCliFlag(process.argv.slice(2), '--data-dir');
   const { server, service } = createAgyDbToolServer(dataDir);
   const transport = new StdioServerTransport();
 
-  const shutdown = async () => {
-    try {
-      await service.dispose();
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
+  setupGracefulShutdown(() => service.dispose());
 
   await server.connect(transport);
-}
-
-function isDirectEntrypoint(argv1: string | undefined, metaUrl: string): boolean {
-  if (!argv1) return false;
-  const selfPath = fileURLToPath(metaUrl);
-  const resolvedArgv = path.resolve(argv1);
-  if (resolvedArgv === selfPath) return true;
-  try {
-    return fs.realpathSync(resolvedArgv) === fs.realpathSync(selfPath);
-  } catch {
-    return false;
-  }
 }
 
 if (isDirectEntrypoint(process.argv[1], import.meta.url)) {

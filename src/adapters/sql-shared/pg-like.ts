@@ -9,6 +9,7 @@ import type {
   ColumnInfo,
   DatabaseAdapter,
   ExecResult,
+  QueryExecOptions,
   QueryResult,
   ResolvedConnection,
   TableInfo,
@@ -18,6 +19,8 @@ import {
   assertIdent,
   clampLimit,
   clampOffset,
+  DEFAULT_SQL_QUERY_MAX_ROWS,
+  DEFAULT_SQL_QUERY_TIMEOUT_MS,
   escapeLikePattern,
   humanize,
   normalizeCell,
@@ -87,15 +90,51 @@ function joinHostSeg(h: PgUrlHost): string {
   return `${h.host}${h.port != null ? ':' + h.port : ''}`;
 }
 
+const MAX_DB_POOLS = 16;
+
+function resolvePgSsl(conn: ResolvedConnection, url?: string): Record<string, unknown> | undefined {
+  const f = conn.fields;
+  const explicitReject =
+    typeof f?.sslRejectUnauthorized === 'boolean'
+      ? f.sslRejectUnauthorized
+      : typeof f?.rejectUnauthorized === 'boolean'
+        ? f.rejectUnauthorized
+        : undefined;
+
+  let sslMode = '';
+  if (url) {
+    const qi = url.indexOf('?');
+    if (qi >= 0) {
+      for (const [k, v] of new URLSearchParams(url.slice(qi + 1))) {
+        if (k.toLowerCase() === 'sslmode') {
+          sslMode = v.toLowerCase();
+          break;
+        }
+      }
+    }
+  }
+
+  if (sslMode === 'disable') return undefined;
+  if (sslMode === 'verify-full' || sslMode === 'verify-ca') {
+    return { rejectUnauthorized: explicitReject ?? true };
+  }
+  if (conn.ssl || sslMode === 'require' || sslMode === 'prefer') {
+    return { rejectUnauthorized: explicitReject ?? false };
+  }
+  return undefined;
+}
+
 function poolConfig(conn: ResolvedConnection, overrideUrl?: string, max = 10): Record<string, unknown> {
   const base: Record<string, unknown> = {
     max,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
+    query_timeout: DEFAULT_SQL_QUERY_TIMEOUT_MS,
   };
+  const effectiveUrl = overrideUrl ?? conn.url;
   if (conn.url) {
     // overrideUrl：多主机探测选定台 / 剥 jdbc: 后的最终 connectionString
-    base.connectionString = overrideUrl ?? conn.url;
+    base.connectionString = effectiveUrl;
   } else if (conn.fields) {
     const f = conn.fields;
     base.host = String(f.host ?? '127.0.0.1');
@@ -107,7 +146,8 @@ function poolConfig(conn: ResolvedConnection, overrideUrl?: string, max = 10): R
   } else {
     throw new Error(`${conn.meta.kind} 连接缺少 url 或 fields 配置`);
   }
-  if (conn.ssl) base.ssl = { rejectUnauthorized: false };
+  const ssl = resolvePgSsl(conn, effectiveUrl);
+  if (ssl) base.ssl = ssl;
   return base;
 }
 
@@ -209,6 +249,18 @@ export async function pgLikePoolCfg(
       if (k.toLowerCase() === 'targetservertype' && v.toLowerCase() === 'master') masterOnly = true;
     }
     const base = poolConfig(conn, firstUrl, max);
+    // 保留 URL 中的 database 路径段与 TLS 配置，避免 pickHost 清空 connectionString 时丢失库名/TLS
+    const pathEnd = /[?#]/.exec(suffix)?.index ?? suffix.length;
+    const rawPathDb = suffix.slice(0, pathEnd).replace(/^\//, '');
+    if (rawPathDb !== '') {
+      try {
+        base.database = decodeURIComponent(rawPathDb);
+      } catch {
+        base.database = rawPathDb;
+      }
+    }
+    const urlSsl = resolvePgSsl(conn, firstUrl);
+    if (urlSsl && !base.ssl) base.ssl = urlSsl;
     // 探测凭据自 prefix userinfo 解出（按最后一个 @ / 最后一个 : 分界）
     if (prefix.endsWith('@')) {
       const body = prefix.slice(prefix.indexOf('://') + 3, -1);
@@ -295,7 +347,19 @@ export async function createPgLikeAdapter(
   const poolFor = (db: string | null): PgLikePool => {
     if (!db || db === mainDb()) return pool;
     const cached = dbPools.get(db);
-    if (cached) return cached;
+    if (cached) {
+      // LRU 刷新最近使用顺序
+      dbPools.delete(db);
+      dbPools.set(db, cached);
+      return cached;
+    }
+    while (dbPools.size >= MAX_DB_POOLS) {
+      const oldestKey = dbPools.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestPool = dbPools.get(oldestKey);
+      dbPools.delete(oldestKey);
+      void oldestPool?.end().catch(() => {});
+    }
     const created = new Driver.Pool(pgCfgWithDatabase(cfg, db));
     setupPool(created); // 与主池一致：error 兜底 + ro 会话只读
     dbPools.set(db, created);
@@ -366,13 +430,38 @@ export async function createPgLikeAdapter(
     return { db: assertIdent(ref.slice(0, i), '数据库'), schema: assertIdent(ref.slice(i + 1), what) };
   };
 
-  function toQueryResult(res: PgLikeResult): QueryResult {
+  function toQueryResult(res: PgLikeResult, maxRows?: number): QueryResult {
     let columns: string[] = (res.fields ?? []).map((f) => f.name);
     if (columns.length === 0 && res.rows.length > 0) {
       columns = Object.keys(res.rows[0]!);
     }
-    const rows = res.rows.map((r) => columns.map((c) => normalizeCell(r[c])));
-    return { columns, rows, rowCount: rows.length };
+    const truncated = maxRows !== undefined && maxRows > 0 && res.rows.length > maxRows;
+    const slice = truncated ? res.rows.slice(0, maxRows) : res.rows;
+    const rows = slice.map((r) => columns.map((c) => normalizeCell(r[c])));
+    return { columns, rows, rowCount: rows.length, ...(truncated ? { truncated: true } : {}) };
+  }
+
+  /** 按目标库/模式执行 SQL：支持 "db"（跨库）与 "db.schema"（跨库 + 临时 search_path，结束 RESET 避免污染池） */
+  async function runTargeted(
+    sql: string,
+    params: unknown[] | undefined,
+    database: string | undefined,
+  ): Promise<PgLikeResult> {
+    if (!database) return run(sql, params ?? []);
+    const dot = database.indexOf('.');
+    if (dot < 0) {
+      return poolFor(assertIdent(database, '数据库')).query(sql, params ?? []);
+    }
+    const dbName = assertIdent(database.slice(0, dot), '数据库');
+    const schemaName = assertIdent(database.slice(dot + 1), 'schema');
+    const client = await poolFor(dbName).connect();
+    try {
+      await client.query(`SET search_path TO ${quoteIdent(schemaName)}, public`);
+      return await client.query(sql, params ?? []);
+    } finally {
+      await client.query('RESET search_path').catch(() => {});
+      client.release();
+    }
   }
 
   /** 内容搜索谓词（countRows/searchRows 共用）：全部列逐个 ILIKE 含绑定模式。
@@ -448,20 +537,16 @@ export async function createPgLikeAdapter(
         return { ok: true, serverInfo: v == null ? kind : conciseServerInfo(kind, String(v)) };
       }),
 
-    query: (sql, params, database) =>
+    query: (sql, params, database, queryOpts?: QueryExecOptions) =>
       humanize(`${kind} 查询失败`, async () => {
-        // 跨库操控（Navicat 式）：指定目标库 → 路由到该库的池（主池事务不跨库，忽略事务路由）
-        const res = database
-          ? await poolFor(assertIdent(database, '数据库')).query(sql, params ?? [])
-          : await run(sql, params ?? []);
-        return toQueryResult(res);
+        const res = await runTargeted(sql, params, database);
+        const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
+        return toQueryResult(res, maxRows);
       }),
 
     execute: (statement, params, database) =>
       humanize(`${kind} 执行失败`, async (): Promise<ExecResult> => {
-        const res = database
-          ? await poolFor(assertIdent(database, '数据库')).query(statement, params ?? [])
-          : await run(statement, params ?? []);
+        const res = await runTargeted(statement, params, database);
         const n = res.rowCount;
         return {
           affectedRows: typeof n === 'number' ? n : undefined,
@@ -651,7 +736,19 @@ export async function createPgLikeAdapter(
       humanize(`${kind} 关闭连接`, async () => {
         if (closed) return; // 幂等：重复 close 为 no-op
         closed = true;
-        await Promise.all([pool.end(), ...[...dbPools.values()].map((p) => p.end())]);
+        // 先回滚并归还活跃事务连接，防止 pool.end() 因未归还 client 永久挂起
+        if (txClient) {
+          const c = txClient;
+          txClient = null;
+          try {
+            await c.query('ROLLBACK').catch(() => {});
+          } finally {
+            c.release();
+          }
+        }
+        const extraPools = [...dbPools.values()];
+        dbPools.clear();
+        await Promise.all([pool.end(), ...extraPools.map((p) => p.end())]);
       }),
   };
 }

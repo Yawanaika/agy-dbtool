@@ -4,24 +4,23 @@
  * 路径解析优先级：
  *  1. 显式传入 dataDir（CLI `--data-dir=${PLUGIN_DATA}` 或测试注入）
  *  2. 环境变量 `AGY_DBTOOL_DATA_DIR`
- *  3. 默认 `~/.gemini/config/data/agy-dbtool`
+ *  3. 默认 `~/.gemini/antigravity/plugin_data/agy-dbtool`
  */
-import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { AuditLog } from './audit.js';
 import { ConnectionStore } from './connections.js';
 import { GrantStore } from './grants.js';
-import { chmodBestEffort } from './io.js';
+import { DIR_MODE, ensureDir } from './io.js';
 import { SecretsBox } from './secrets.js';
 import { TransferConfigStore } from './transfer-config.js';
 import { TransferLog } from './transfer-history.js';
 import { UiStateStore } from './ui-state.js';
 
-export { normalizeProjectKey, GLOBAL_PROJECT_KEY } from './normalize.js';
+export { normalizeProjectKey, GLOBAL_PROJECT_KEY, isSameOrSubpath, matchDeepestAncestorKey } from './normalize.js';
 export { mergeUrlCredentials, redactUrl, DuplicateConnectionError } from './connections.js';
-export { encryptPayload, decryptPayload, DECRYPT_FAIL_MESSAGE } from './export-crypto.js';
-export type { DangerLevel, AuditEntry, AuditEntryInput } from './audit.js';
+export { encryptPayload, decryptPayload, DECRYPT_FAIL_MESSAGE, EXPORT_FORMAT } from './export-crypto.js';
+export type { DangerLevel, AuditEntry, AuditEntryInput, AuditLogOptions } from './audit.js';
 export type { ConnectionCreateInput, ConnectionUpdateInput, ConnRecord } from './connections.js';
 export type { GrantEntry } from './grants.js';
 export type { SecretEntry } from './secrets.js';
@@ -34,7 +33,7 @@ export { AuditLog, ConnectionStore, GrantStore, SecretsBox, TransferConfigStore,
 export function defaultDataDir(): string {
   const fromEnv = process.env['AGY_DBTOOL_DATA_DIR'];
   if (fromEnv && fromEnv.trim() !== '') return path.resolve(fromEnv.trim());
-  return path.join(os.homedir(), '.gemini', 'config', 'data', 'agy-dbtool');
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-dbtool');
 }
 
 export class DbToolStore {
@@ -49,8 +48,7 @@ export class DbToolStore {
 
   constructor(dataDir?: string) {
     this.dir = dataDir && dataDir.trim() !== '' ? path.resolve(dataDir) : defaultDataDir();
-    fs.mkdirSync(this.dir, { recursive: true });
-    chmodBestEffort(this.dir, 0o700);
+    ensureDir(this.dir, DIR_MODE);
     this.secrets = new SecretsBox(this.dir);
     this.grants = new GrantStore(this.dir);
     this.audit = new AuditLog(this.dir);

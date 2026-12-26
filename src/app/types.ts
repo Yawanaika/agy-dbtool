@@ -1,6 +1,6 @@
 export type DbKind = 'mysql' | 'postgresql' | 'sqlite' | 'redis' | 'mongodb';
 export type AccessMode = 'ro' | 'rw';
-export type NormalizedCell = string | number | null;
+export type NormalizedCell = string | number | boolean | null;
 export type PanelTab = 'connections' | 'grants' | 'browse' | 'console' | 'transfer' | 'audit';
 export type Locale = 'zh' | 'en';
 
@@ -60,8 +60,8 @@ export interface AppServerState {
   grants: GrantItem[];
   directGrants: Array<{ connId: string; mode: AccessMode }>;
   globalGrants: Array<{ connId: string; mode: AccessMode }>;
-  knownProjects: string[];
-  auditTail: AuditEntry[];
+  knownProjects?: string[];
+  auditTail?: AuditEntry[];
   uiState: UiState;
   roots: string[];
   dataDir?: string;
@@ -152,9 +152,9 @@ export interface TransferTableProgress {
 }
 
 export interface TransferSnapshot {
-  taskId: string;
-  status: 'running' | 'completed' | 'failed' | 'cancelled';
-  startedAt: string;
+  taskId?: string;
+  status: 'running' | 'done' | 'failed' | 'cancelled';
+  startedAt?: string;
   finishedAt?: string;
   tables: TransferTableProgress[];
   failures: Array<{ table: string; shard: number; error: string; lastKey?: string }>;

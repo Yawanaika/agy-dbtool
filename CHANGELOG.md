@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to `agy-dbtool` are documented in this file.
+
+## [1.1.0] - 2026-12-26
+
+### Added
+- **Split Read/Write Model Tools**: Split `db_manager` into dedicated `db_query` (`readOnlyHint: true`: `list_connections`, `schema`, `preview`, `query`) and `db_execute` (`destructiveHint: true`: `execute`, `run_script`) with strict Zod input validation and 64 KiB UTF-8 safe output budgeting.
+- **Shared Core via `agy-plugin-kit`**:
+  - AES-256-GCM at-rest encryption for `secrets.json` (`FileSecretVault`, `AGY_DBTOOL_MASTER_KEY`) with seamless backward-compatible migration of legacy plaintext secrets.
+  - Rotating, redacted `audit.jsonl` (`RotatingAuditLog`, `0600` permissions, 10 MiB rotation, reverse filtered per-project reads).
+  - Deepest-ancestor project grant matching (`matchDeepestAncestorKey`) and Windows backslash path normalization.
+  - Cross-platform atomic CLI installer (`runPluginCli`) fixing Windows Node 22 `npm.cmd` `EINVAL` and non-atomic upgrades.
+  - `AgyAppBridge` in the MCP App UI with retryable connection, accumulating multi-pill context references (`label`, `description`, `group`), and `sendChatMessage` support.
+- **AI Diagnostics in SQL Console**: One-click **"Ask AI to Diagnose / 发送给 AI 诊断"** button on query errors and slow queries (`>= 500ms`) when the host supports `message`.
+- **CI/CD Workflows**: Added cross-platform GitHub Actions CI (`ubuntu`/`macos`/`windows`) and npm/GitHub release workflows.
+
+### Security
+- **SQL Guard Lexical Hardening**:
+  - Replaced naive regex comment stripping with a SQL lexer handling single/double-quoted strings, backticks, PostgreSQL `$tag$...$tag$` dollar quotes, and preserving MySQL executable conditional comments (`/*!50000 ... */`).
+  - Eliminated false positives on string literals (`WHERE action = 'delete'`, `SELECT 'a;b'`).
+  - Blocked top-level multi-statement smuggling across ALL statement types (including `INSERT ...; DROP TABLE ...`).
+  - Removed `SET` and `USE` from `SQL_READ_HEADS` to prevent `ro` privilege escalation and connection pool pollution.
+  - Blocked SQLite `PRAGMA name(val)` and `PRAGMA name = val`, unfiltered `DELETE` / `UPDATE` without `WHERE`, and dangerous built-in functions (`pg_read_file`, `pg_ls_dir`, `lo_import`, `lo_export`, `pg_terminate_backend`, `load_extension`, `COPY ... TO PROGRAM`).
+  - Enforced `READ_ONLY` directly (never issuing `NEEDS_CONFIRMATION`) when mutating statements target `ro`-granted connections.
+  - Bound `transferStart` confirmation challenges to both `writeMode` and `overwriteStructure`.
+- **Sandboxed `run_script` Hardening**:
+  - Fixed Node 22.5–22.12 `--experimental-permission` vs. Node >= 22.13 `--permission` flag selection and added `--max-old-space-size=256`.
+  - Isolated `worker.cjs` with null-prototype `vm.createContext`, `wasm: false`, and in-sandbox proxy functions to block `db.query.constructor.constructor('return process')()` escapes; added `BigInt`-safe cloning.
+  - Wired `runScript` to execute on its dedicated `sessionAdapter` so timeouts immediately close the active DB connection, and fixed `NEEDS_CONFIRMATION` double-JSON-stringification.
+- **Narrowed `open_db_console` Payload**: Excluded `knownProjects` and `auditTail` from `open_db_console` `structuredContent` (still loaded by UI via `app_state`) and added `hideFloatingComposer: true` to `aux_pane`.
+
+### Fixed
+- **Redis Adapter & Transfer**: Registered `client.on('error')` to prevent crash-on-disconnect, bounded `reconnectStrategy`, fixed user-only `buildUrl` missing `@`, allowed post-confirmation dangerous commands, clamped `ZRANGE`/`XRANGE`, fixed transfer `count()` not blindly subtracting 2, and ensured `writeBatch` rollback only deletes newly created keys in `replace` mode.
+- **MongoDB Adapter**: Routed `query` & `execute` through `dbOf(database)`, revived Extended JSON (`$oid`/`$date`) in `query` filters & pipelines, added `serverSelectionTimeoutMS: 10000`, truly truncated `distinct`, added numeric/boolean/ObjectId smart matching in `browseFilterDoc`, and enabled confirmed `dropDatabase`/`drop`.
+- **PostgreSQL, MySQL, & SQLite Adapters**: Added PG `"db.schema"` query/execute routing, preserved `database`/TLS in `pickHost`, bounded `dbPools` LRU to 16, released active transactions before `close()`, added controllable SSL `rejectUnauthorized`, allowed MySQL `WITH` on `ro` (blocked `USE`), routed parameterless MySQL `execute` over text protocol to avoid `ER_UNSUPPORTED_PS`, enabled SQLite BigInt reads and `file://` URL decoding, preserved booleans & truncated oversized strings in `normalizeCell`, and added default 500-row query caps + timeouts.
+- **Cross-DB Transfer Engine**: Fixed `planShards` offset skew (`Math.floor((i * totalRows) / shardCount)`), skipped `runClearPass` when tables do not exist or `overwriteStructure` is enabled, cached `describe()` across batches, closed `gate.writer` in `finally`, cancelled running transfers & unreffed cleanup timers in `dispose()`, and fixed PG `describeIndexes` (`indpred IS NULL`) & `pg_get_serial_sequence` quoting.
+- **MCP App UI**: Prevented `fetchState()` from clobbering `open_db_console` deep-links or saved language; kept `BrowsePanel` & `ConsolePanel` mounted on tab switches; switched `SqlEditor` to CodeMirror `Compartment.reconfigure` with dark-theme adaptive syntax colors and table schema autocomplete; fixed `TransferPanel` `'done'` status badge and dynamic PG schema picker; added pagination race protection, project cache clearing, and expandable/copyable cell details in `BrowsePanel`.
+- **Default Data Dir & Packaging**: Unified default data directory to `~/.gemini/antigravity/plugin_data/agy-dbtool`; switched license to MITNC-1.1 (`SEE LICENSE IN LICENSE`); removed unused `bson` and `@lezer/highlight` dependencies.
+
+## [1.0.3] - 2026-04-01
+
+- Added MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all tools.
+- Expanded end-to-end MCP server & app contract tests and patched dependency CVEs.
+
+## [1.0.2] - 2026-03-25
+
+- Synced npm metadata, added bilingual README (`README.md` / `README.zh.md`), console screenshots, and social preview.
+
+## [1.0.1] - 2026-03-20
+
+- Replaced blocked `window.confirm` dialogs inside iframe with in-app confirmation modals.
+
+## [1.0.0] - 2026-03-15
+
+- Initial release of `agy-dbtool`: 5 database engines (MySQL, PostgreSQL, SQLite, Redis, MongoDB), native SEP-1865 MCP App console, project-scoped `ro`/`rw` grants, danger confirmation challenges, sandboxed script runner, and cross-DB transfer.

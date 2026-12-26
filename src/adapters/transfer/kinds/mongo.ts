@@ -142,7 +142,11 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
     return { precision, scale };
   }
 
+  const describeCache = new Map<string, TransferTable>();
+
   const describe = async (name: string): Promise<TransferTable> => {
+    const cached = describeCache.get(name);
+    if (cached) return cached;
     const coll = db.collection(name);
     const sample = (await coll.find({}).limit(SAMPLE_LIMIT).toArray()) as Record<string, unknown>[];
     // 字段并集（首次出现顺序）+ 类型推断（首个非 null 类型）
@@ -172,7 +176,9 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
       primaryKey: fieldName === '_id',
       ...(decimalCols.has(fieldName) ? decimalCols.get(fieldName)! : {}),
     }));
-    return { name, columns };
+    const resTable: TransferTable = { name, columns };
+    describeCache.set(name, resTable);
+    return resTable;
   };
 
   // _id 的原始 BSON 形态（keyset 游标 after 还原用）；混类型 = null（不分片）

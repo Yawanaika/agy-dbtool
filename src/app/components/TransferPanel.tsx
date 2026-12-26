@@ -47,10 +47,17 @@ export const TransferPanel: React.FC<Props> = ({
   const [cfg, setCfg] = useState<TransferConfig>(DEFAULT_CFG);
   const [sourceDb, setSourceDb] = useState('');
   const [targetDb, setTargetDb] = useState('');
+  const [sourceSchema, setSourceSchema] = useState('');
+  const [targetSchema, setTargetSchema] = useState('');
   const [sourceDbs, setSourceDbs] = useState<string[]>([]);
   const [targetDbs, setTargetDbs] = useState<string[]>([]);
+  const [sourceSchemas, setSourceSchemas] = useState<string[]>([]);
+  const [targetSchemas, setTargetSchemas] = useState<string[]>([]);
   const [sourceTables, setSourceTables] = useState<TableInfo[]>([]);
   const [selectedTables, setSelectedTables] = useState<Set<string>>(new Set());
+
+  const srcConnObj = readableConns.find((c) => c.id === cfg.sourceConnId);
+  const dstConnObj = writableConns.find((c) => c.id === cfg.targetConnId);
 
   const [subTab, setSubTab] = useState<'live' | 'history' | 'logs'>('live');
   const [liveTasks, setLiveTasks] = useState<Array<{ taskId: string; snapshot: TransferSnapshot }>>([]);
@@ -102,15 +109,68 @@ export const TransferPanel: React.FC<Props> = ({
   }, [cfg.targetConnId, projectPath]);
 
   useEffect(() => {
+    if (!cfg.sourceConnId || srcConnObj?.kind !== 'postgresql' || !sourceDb) {
+      setSourceSchemas([]);
+      setSourceSchema('');
+      return;
+    }
+    void (async () => {
+      const res = await bridge.callTool<string[]>('app_browse', {
+        op: 'schemas',
+        projectPath,
+        connId: cfg.sourceConnId,
+        database: sourceDb,
+      });
+      if (res.ok && res.data && res.data.length > 0) {
+        setSourceSchemas(res.data);
+        setSourceSchema((prev) =>
+          res.data!.includes(prev) ? prev : res.data!.includes('public') ? 'public' : res.data![0]!,
+        );
+      } else {
+        setSourceSchemas([]);
+        setSourceSchema('');
+      }
+    })();
+  }, [cfg.sourceConnId, srcConnObj?.kind, sourceDb, projectPath]);
+
+  useEffect(() => {
+    if (!cfg.targetConnId || dstConnObj?.kind !== 'postgresql' || !targetDb) {
+      setTargetSchemas([]);
+      setTargetSchema('');
+      return;
+    }
+    void (async () => {
+      const res = await bridge.callTool<string[]>('app_browse', {
+        op: 'schemas',
+        projectPath,
+        connId: cfg.targetConnId,
+        database: targetDb,
+      });
+      if (res.ok && res.data && res.data.length > 0) {
+        setTargetSchemas(res.data);
+        setTargetSchema((prev) =>
+          res.data!.includes(prev) ? prev : res.data!.includes('public') ? 'public' : res.data![0]!,
+        );
+      } else {
+        setTargetSchemas([]);
+        setTargetSchema('');
+      }
+    })();
+  }, [cfg.targetConnId, dstConnObj?.kind, targetDb, projectPath]);
+
+  useEffect(() => {
     if (!cfg.sourceConnId) return;
-    const srcConn = readableConns.find((c) => c.id === cfg.sourceConnId);
-    if (srcConn?.kind === 'redis') {
+    if (srcConnObj?.kind === 'redis') {
       setSourceTables([{ name: '__redis_keys', type: 'envelope' }]);
       setSelectedTables(new Set(['__redis_keys']));
       return;
     }
+    if (srcConnObj?.kind === 'postgresql' && sourceDb && !sourceSchema) return;
     void (async () => {
-      const loc = srcConn?.kind === 'postgresql' && sourceDb ? `${sourceDb}.public` : sourceDb || undefined;
+      const loc =
+        srcConnObj?.kind === 'postgresql' && sourceDb && sourceSchema
+          ? `${sourceDb}.${sourceSchema}`
+          : sourceDb || undefined;
       const res = await bridge.callTool<TableInfo[]>('app_browse', {
         op: 'tables',
         projectPath,
@@ -122,7 +182,7 @@ export const TransferPanel: React.FC<Props> = ({
         setSelectedTables(new Set());
       }
     })();
-  }, [cfg.sourceConnId, sourceDb, projectPath]);
+  }, [cfg.sourceConnId, srcConnObj?.kind, sourceDb, sourceSchema, projectPath]);
 
   const refreshStatus = async () => {
     const [liveRes, histRes, logRes] = await Promise.all([
@@ -158,7 +218,9 @@ export const TransferPanel: React.FC<Props> = ({
         ...cfg,
         tables: [...selectedTables],
         sourceDatabase: sourceDb || undefined,
+        sourceSchema: srcConnObj?.kind === 'postgresql' ? sourceSchema || undefined : undefined,
         targetDatabase: targetDb || undefined,
+        targetSchema: dstConnObj?.kind === 'postgresql' ? targetSchema || undefined : undefined,
       },
     });
     if (!res.ok && res.code === 'NEEDS_CONFIRMATION' && res.challengeId) {
@@ -238,6 +300,20 @@ export const TransferPanel: React.FC<Props> = ({
                 ))}
               </select>
             )}
+            {srcConnObj?.kind === 'postgresql' && sourceSchemas.length > 0 && (
+              <select
+                className="select mono"
+                value={sourceSchema}
+                onChange={(e) => setSourceSchema(e.target.value)}
+                title={t(locale, 'schemaLabel')}
+              >
+                {sourceSchemas.map((s) => (
+                  <option key={s} value={s}>
+                    schema: {s}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -259,6 +335,20 @@ export const TransferPanel: React.FC<Props> = ({
                 {targetDbs.map((d) => (
                   <option key={d} value={d}>
                     {d}
+                  </option>
+                ))}
+              </select>
+            )}
+            {dstConnObj?.kind === 'postgresql' && targetSchemas.length > 0 && (
+              <select
+                className="select mono"
+                value={targetSchema}
+                onChange={(e) => setTargetSchema(e.target.value)}
+                title={t(locale, 'schemaLabel')}
+              >
+                {targetSchemas.map((s) => (
+                  <option key={s} value={s}>
+                    schema: {s}
                   </option>
                 ))}
               </select>
@@ -451,7 +541,15 @@ export const TransferPanel: React.FC<Props> = ({
               .map((h, i) => (
                 <div key={`${h.taskId}-${i}`} style={{ borderTop: '1px solid var(--border-secondary)', paddingTop: 6, fontSize: 11.5 }}>
                   <div className="row-flex">
-                    <span className={`badge ${h.status === 'completed' ? 'badge-success' : 'badge-danger'}`}>
+                    <span
+                      className={`badge ${
+                        h.status === 'done' || h.status === 'completed'
+                          ? 'badge-success'
+                          : h.status === 'cancelled'
+                            ? 'badge-warning'
+                            : 'badge-danger'
+                      }`}
+                    >
                       {h.status ?? 'finish'}
                     </span>
                     <span className="muted">{h.ts.replace('T', ' ').slice(0, 19)}</span>

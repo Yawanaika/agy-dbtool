@@ -4,7 +4,7 @@ English | [中文](README.zh.md)
 
 [![npm version](https://img.shields.io/npm/v/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
 [![npm downloads](https://img.shields.io/npm/dm/agy-dbtool.svg)](https://www.npmjs.com/package/agy-dbtool)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-blue.svg)](LICENSE)
 [![Node.js >= 22.5](https://img.shields.io/badge/node-%3E%3D22.5.0-brightgreen.svg)](https://nodejs.org)
 [![MCP App SEP-1865](https://img.shields.io/badge/MCP%20App-SEP--1865-0ea5e9.svg)](https://github.com/modelcontextprotocol/ext-apps)
 [![M8ven_Score](https://m8ven.ai/badge/mcp/yawanaika/agy-dbtool)](https://m8ven.ai/mcp/yawanaika/agy-dbtool?s=readme)
@@ -91,12 +91,13 @@ node bin/cli.mjs install --link
 
 ### 1. Native MCP Server (`agy-dbtool_dbtool`)
 
-Exposes only **2 model-facing tools** for minimal context overhead and zero tool-selection ambiguity:
+Exposes **3 cleanly separated model-facing tools** with strict Zod input validation, MCP tool annotations (`readOnlyHint` / `destructiveHint`), and 64 KiB UTF-8 safe output budgeting:
 
-| Tool | Purpose |
-| :--- | :--- |
-| `db_manager` | Unified 6-action database tool: `list_connections`, `query`, `execute`, `schema`, `preview`, `run_script` |
-| `open_db_console` | Opens the interactive DB Tool MCP App in `aux_pane` (side panel) or `global` (left sidebar) |
+| Tool | Annotations | Purpose |
+| :--- | :--- | :--- |
+| `db_query` | `readOnlyHint: true`, `destructiveHint: false` | Read-only actions: `list_connections`, `schema`, `preview`, `query` (capped at 500 rows) |
+| `db_execute` | `readOnlyHint: false`, `destructiveHint: true` | Write/script actions (requires `rw`): `execute`, `run_script` |
+| `open_db_console` | `readOnlyHint: true`, `destructiveHint: false` | Opens the interactive DB Tool MCP App in `aux_pane` (side panel) or `global` (left sidebar) |
 
 Six internal App-only tools (`_meta.ui.visibility: ["app"]`: `app_state`, `app_connections`, `app_grants`, `app_browse`, `app_console`, `app_transfer`) are called exclusively by the embedded MCP App over standard MCP JSON-RPC — **no local HTTP port**, zero CORS/CSRF exposure.
 
@@ -110,11 +111,12 @@ Single-file bundled UI that adapts automatically to Antigravity light/dark theme
   - Tree navigation (Connection → Database → Schema → Table/View) with cross-database table search.
   - Navicat-style **multi-tab** browsing with independent filter state, pagination, and cached rows per tab.
   - Visual AND/OR filter builder with 20 parameterized operators (negation, ranges, lists, null checks).
-  - Cell inspector drawer and one-click `@database` / `@db` / `@col` / `@row` chat context injection via MCP App `updateModelContext`.
+  - Cell inspector with full multi-line expansion, one-click copy, and accumulating multi-pill `@database` / `@db` / `@col` / `@row` chat context injection via MCP App `updateModelContext`.
 - **CodeMirror 6 SQL Console**:
-  - Multi-tab editor with dialect-aware syntax highlighting, table/column schema autocomplete, and one-click `sql-formatter` formatting.
+  - Multi-tab editor with dark/light adaptive syntax highlighting, table schema autocomplete, non-destructive `Compartment` reconfiguration, and one-click `sql-formatter` formatting.
+  - One-click **Ask AI to Diagnose** action on query errors and slow queries via MCP App `sendMessage`.
   - Tri-state result sorting, pagination, CSV/JSON export, and query history replay.
-  - Sticky-connection transactions under `rw` grants (`BEGIN` / `COMMIT` / `ROLLBACK`, auto-rollback & audit after 5 minutes idle).
+  - Sticky-connection transactions under `rw` grants (`BEGIN` / `COMMIT` / `ROLLBACK`, auto-rollback on tab close or after 5 minutes idle).
   - Controlled sandbox script execution (`run_script`).
 - **Cross-Database Data Transfer**:
   - Table-level migration across all 5 engines with `insert` / `ignore` / `replace` / `truncate` write modes.
@@ -123,12 +125,13 @@ Single-file bundled UI that adapts automatically to Antigravity light/dark theme
   - Real-time progress polling, cancellation, and per-project isolated transfer logs.
 - **Full Audit Log**: Every operation (reads, writes, pending confirmations, denials) is appended to `audit.jsonl` and filterable by status or risk level in the console.
 
-### 3. Defense-in-Depth Security Model
+### 3. Defense-in-Depth Security Model (Powered by `agy-plugin-kit`)
 
-- **Least-Privilege Credential Storage**: `secrets.json`, `grants.json`, `transfer-config.json`, and `ui-state.json` are written with `0600` permissions; passwords and raw connection URIs are never returned to the model or frontend UI.
-- **Workspace Isolation**: Unauthorized workspaces are denied by default unless explicitly granted or covered by an opt-in global `*` rule.
-- **One-Time Danger Confirmation**: High-risk operations (DDL, `DROP` / `TRUNCATE`, unfiltered `DELETE` / `UPDATE`, `FLUSHALL`, `dropDatabase`, etc.) enforce `NEEDS_CONFIRMATION` with a scope-bound SHA-256 `challengeId` (5-minute TTL, single-use) shared across both Agent and Console.
-- **Sandboxed Script Runner**: `run_script` runs in an isolated child process with Node `--permission` (filesystem disabled) + `node:vm`, injecting only scoped `db.query` / `db.execute` handles with a 60-second `SIGKILL` timeout.
+- **AES-256-GCM Encrypted Credential Vault**: `secrets.json` is encrypted at rest via `FileSecretVault` (`0600` master key or `AGY_DBTOOL_MASTER_KEY`, with automatic transparent migration from legacy plaintext files); `grants.json`, `transfer-config.json`, and `ui-state.json` are written atomically with `0600` permissions; passwords and raw URIs are never returned to the model or frontend UI.
+- **Workspace & Ancestor Isolation**: Unauthorized workspaces are denied by default unless covered by an explicit project grant, deepest matching ancestor directory grant, or opt-in global `*` rule; MCP client roots prevent cross-workspace grant spoofing.
+- **Lexical SQL Guard & One-Time Danger Confirmation**: A SQL lexer distinguishes single/double-quoted strings and PostgreSQL `$tag$...$tag$` dollar quotes while inspecting MySQL conditional comments (`/*!...*/`), blocking top-level multi-statements, `SET`/`USE` session mutations on `ro` connections, SQLite `PRAGMA name(val)` / `PRAGMA name = val`, unfiltered `DELETE`/`UPDATE`, and dangerous built-in functions (`pg_read_file`, `lo_import`, `load_extension`, `COPY ... PROGRAM`). High-risk operations enforce `NEEDS_CONFIRMATION` with a constant-time SHA-256 scope-bound `challengeId` (5-minute TTL, single-use) shared across both Agent and Console.
+- **Hardened Script Sandbox**: `run_script` runs in an isolated child process with Node `--permission` / `--experimental-permission` (filesystem disabled) + `--max-old-space-size=256` + null-prototype `node:vm` (`wasm: false`, in-sandbox frozen proxies preventing host prototype escapes) and a dedicated per-script DB connection torn down immediately on the 60-second `SIGKILL` timeout.
+- **Rotating, Redacted Audit Log**: `audit.jsonl` (`0600`, 10 MiB auto-rotation) automatically scrubs passwords, tokens, and connection URIs before writing and supports bounded reverse per-project filtering.
 
 ---
 
@@ -161,11 +164,11 @@ agy-dbtool/
 Defaults to `${PLUGIN_DATA}` in Antigravity (typically `~/.gemini/antigravity/plugin_data/agy-dbtool`), overridable via `--data-dir` or `AGY_DBTOOL_DATA_DIR`:
 
 - `connections.json` — sanitized connection metadata
-- `secrets.json` (`0600`) — passwords and full connection URIs
-- `grants.json` (`0600`) — per-project and optional global `ro`/`rw` grants
+- `secrets.json` (`0600`) — AES-256-GCM encrypted passwords and full connection URIs (backed by `.master.key` or `AGY_DBTOOL_MASTER_KEY`)
+- `grants.json` (`0600`) — per-project, ancestor, and optional global `ro`/`rw` grants
 - `transfer-config.json` (`0600`) — per-project transfer presets
 - `ui-state.json` (`0600`) — console tabs, query history, and language preference
-- `audit.jsonl` — append-only full audit trail
+- `audit.jsonl` (`0600`) — rotating, redacted full audit trail (10 MiB auto-rotation)
 - `transfer-log.jsonl` — data transfer history and progress logs
 
 ---
@@ -190,4 +193,4 @@ npm test            # Run Vitest test suite
 ## Acknowledgements & License
 
 - Architecture and UX inspired by [dsh-db-tool](https://github.com/mengqi1436/dsh-db-tool), re-architected natively for the Antigravity plugin system and SEP-1865 MCP App protocol.
-- Licensed under the [MIT License](LICENSE).
+- Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX: LicenseRef-MITNC-1.1`).
