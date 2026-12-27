@@ -9,7 +9,7 @@ import type { AppServerState } from './types';
 
 export type { BridgeCapabilitiesSummary, BridgeContextItem, BridgeListeners, McpUiHostContext };
 
-const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.1.1';
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
 
 export const bridge = new AgyAppBridge<AppServerState>({
   name: 'AGY DB Tool',

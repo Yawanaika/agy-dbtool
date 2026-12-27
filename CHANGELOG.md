@@ -2,6 +2,16 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+### Changed
+- **Shared Core (`agy-plugin-kit` v1.2.0)**: Migrated `GrantStore` (`ResourceGrantStore`), `SecretsBox` (`EncryptedSecretMapStore`), `UiStateStore` (`JsonStateStore`), `TransferConfigStore` (`ProjectConfigStore`), `defaultDataDir` (`resolvePluginDataDir`), and `bridge` (`AgyAppBridge`) to `agy-plugin-kit@1.2.0`, eliminating ~255 lines of duplicated store/bridge boilerplate while preserving 100% on-disk wire compatibility.
+- **Guard**: Adopted `ChallengeStore` `matchEmptyScope` to remove the parallel `unscopedIds` set that could leak across expiry sweeps.
+- **CI & Docs**: Added `timeout-minutes: 20` and `npm run release:check` (`assertVersionAlignment`) to CI, and added the CI status badge to `README.md` / `README.zh.md`.
+
+### Tests
+- Added `tests/engine-coverage.spec.ts` (+13 tests; 40 total) covering FK dependency DAG/Tarjan SCC planning, all SQL browse filter operators & escaping, real SQLite transfer `ignore`/`replace`/cancellation/error lifecycles, and child script sandbox timeout & error propagation.
+
 ## [1.1.1] - 2026-12-26
 
 ### Fixed
