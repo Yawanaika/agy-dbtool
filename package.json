@@ -66,13 +66,14 @@
     "build:server": "tsc -p tsconfig.server.json && node -e \"const fs=require('node:fs'); fs.mkdirSync('dist/script',{recursive:true}); fs.copyFileSync('src/script/worker.cjs','dist/script/worker.cjs');\"",
     "build:app": "vite build",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.app.json --noEmit",
+    "release:check": "node -e \"import('agy-plugin-kit/cli').then((m) => m.assertVersionAlignment())\"",
     "test": "vitest run",
     "test:watch": "vitest",
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.1",
-    "agy-plugin-kit": "^1.0.0",
+    "agy-plugin-kit": "^1.2.0",
     "mongodb": "^7.0.0",
     "mysql2": "^3.14.0",
     "pg": "^8.16.0",

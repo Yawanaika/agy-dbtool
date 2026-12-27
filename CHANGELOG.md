@@ -6,7 +6,7 @@ All notable changes to `agy-dbtool` are documented in this file.
 
 ### Fixed
 - **Windows Test Compatibility**: Switched SQLite `file://` URL test construction to `node:url` `pathToFileURL` for clean Windows drive-letter handling.
-- **CI**: Switched macOS matrix runner to `macos-14` for faster queue turnaround and verified all platforms green.
+- **CI**: Switched macOS matrix runner to `macos-15` and verified cross-platform matrix.
 
 ## [1.1.0] - 2026-12-26
 

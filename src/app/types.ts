@@ -1,3 +1,5 @@
+import type { BridgeRpcResult } from 'agy-plugin-kit/bridge';
+
 export type DbKind = 'mysql' | 'postgresql' | 'sqlite' | 'redis' | 'mongodb';
 export type AccessMode = 'ro' | 'rw';
 export type NormalizedCell = string | number | boolean | null;
@@ -174,14 +176,4 @@ export interface TransferLogEntry {
   failures?: Array<{ table: string; shard: number; error: string; lastKey?: string }>;
 }
 
-export interface AppRpcResult<T = unknown> {
-  ok: boolean;
-  data?: T;
-  code?: string;
-  error?: string;
-  needConfirmation?: boolean;
-  challengeId?: string;
-  statement?: string;
-  danger?: 'danger';
-  reason?: string;
-}
+export type AppRpcResult<T = unknown> = BridgeRpcResult<T>;

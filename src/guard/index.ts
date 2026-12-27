@@ -456,7 +456,6 @@ function encodeScopeKey(scope?: ChallengeScope): string {
 
 export class ChallengeStore {
   private readonly inner: KitChallengeStore;
-  private readonly unscopedIds = new Set<string>();
 
   constructor(opts?: ChallengeStoreOptions) {
     this.inner = new KitChallengeStore({
@@ -466,6 +465,7 @@ export class ChallengeStore {
       idBytes: 12,
       sweepIntervalMs: opts?.sweepIntervalMs ?? 60 * 1000,
       now: opts?.now,
+      matchEmptyScope: true,
     });
   }
 
@@ -476,9 +476,6 @@ export class ChallengeStore {
   create(statement: string, scope?: ChallengeScope): Challenge {
     const scopeKey = encodeScopeKey(scope);
     const rec = this.inner.issue(statement.trim(), scopeKey);
-    if (!scope) {
-      this.unscopedIds.add(rec.id);
-    }
     return {
       id: rec.id,
       statementHash: rec.hash,
@@ -489,9 +486,7 @@ export class ChallengeStore {
   }
 
   consume(id: string, statement: string, scope?: ChallengeScope): boolean {
-    const wasUnscoped = this.unscopedIds.delete(id);
-    const scopeKey = wasUnscoped ? '' : encodeScopeKey(scope);
-    return this.inner.consume(id, statement.trim(), scopeKey);
+    return this.inner.consume(id, statement.trim(), encodeScopeKey(scope));
   }
 
   sweep(): void {
@@ -499,7 +494,6 @@ export class ChallengeStore {
   }
 
   dispose(): void {
-    this.unscopedIds.clear();
     this.inner.dispose();
   }
 }

@@ -6,8 +6,8 @@
  *  2. 环境变量 `AGY_DBTOOL_DATA_DIR`
  *  3. 默认 `~/.gemini/antigravity/plugin_data/agy-dbtool`
  */
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { resolvePluginDataDir } from 'agy-plugin-kit/mcp';
 import { AuditLog } from './audit.js';
 import { ConnectionStore } from './connections.js';
 import { GrantStore } from './grants.js';
@@ -31,9 +31,7 @@ export { DEFAULT_TRANSFER_CONFIG } from './transfer-config.js';
 export { AuditLog, ConnectionStore, GrantStore, SecretsBox, TransferConfigStore, TransferLog, UiStateStore };
 
 export function defaultDataDir(): string {
-  const fromEnv = process.env['AGY_DBTOOL_DATA_DIR'];
-  if (fromEnv && fromEnv.trim() !== '') return path.resolve(fromEnv.trim());
-  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'agy-dbtool');
+  return resolvePluginDataDir('agy-dbtool', { envVar: 'AGY_DBTOOL_DATA_DIR' });
 }
 
 export class DbToolStore {

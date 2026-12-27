@@ -1,9 +1,8 @@
 /**
- * transfer-config.json：项目级数据传输页配置。
+ * transfer-config.json：项目级数据传输页配置；底层委托 agy-plugin-kit/state 的 ProjectConfigStore。
  */
-import * as path from 'node:path';
-import { normalizeProjectKey } from './normalize.js';
-import { readJson, writeJsonAtomic } from './io.js';
+import { ProjectConfigStore } from 'agy-plugin-kit/state';
+import { FILE_MODE } from './io.js';
 
 export interface TransferConfig {
   sourceConnId: string;
@@ -25,30 +24,22 @@ export const DEFAULT_TRANSFER_CONFIG: TransferConfig = {
   overwriteStructure: false,
 };
 
-interface TransferConfigFile {
-  configs: Record<string, TransferConfig>;
-}
-
 export class TransferConfigStore {
-  private readonly file: string;
+  private readonly inner: ProjectConfigStore<TransferConfig>;
 
   constructor(dir: string) {
-    this.file = path.join(dir, 'transfer-config.json');
-  }
-
-  private load(): TransferConfigFile {
-    const raw = readJson<TransferConfigFile>(this.file, { configs: {} });
-    return { configs: raw?.configs ?? {} };
+    this.inner = new ProjectConfigStore<TransferConfig>(dir, {
+      fileName: 'transfer-config.json',
+      defaults: () => ({ ...DEFAULT_TRANSFER_CONFIG }),
+      fileMode: FILE_MODE,
+    });
   }
 
   get(projectPath: string): TransferConfig {
-    const raw = this.load().configs[normalizeProjectKey(projectPath)];
-    return raw ? { ...DEFAULT_TRANSFER_CONFIG, ...raw } : { ...DEFAULT_TRANSFER_CONFIG };
+    return this.inner.get(projectPath);
   }
 
   set(projectPath: string, config: TransferConfig): void {
-    const data = this.load();
-    data.configs[normalizeProjectKey(projectPath)] = config;
-    writeJsonAtomic(this.file, data, 0o600);
+    this.inner.set(projectPath, config);
   }
 }
