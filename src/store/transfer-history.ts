@@ -1,8 +1,18 @@
 /**
- * transfer-log.jsonl：传输过程日志与历史。
+ * transfer-log.jsonl：传输过程日志与历史（0600 权限 + 自动脱敏 + 轮转 + 倒序尾读 + 原子重写）。
  */
+import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { redactText } from 'agy-plugin-kit/redact';
+import {
+  appendJsonl,
+  chmodBestEffort,
+  DEFAULT_AUDIT_MAX_BYTES,
+  ensureDir,
+  FILE_MODE,
+  readJsonlTail,
+} from './io.js';
 
 export type TransferLogType = 'start' | 'table' | 'progress' | 'finish';
 
@@ -31,6 +41,30 @@ export interface TransferLogEntry {
 
 export type TransferLogInput = Omit<TransferLogEntry, 'ts'> & { ts?: string };
 
+function redactEntry(entry: TransferLogEntry, extraSecrets?: readonly string[]): TransferLogEntry {
+  const scrub = (s: string): string => redactText(s, extraSecrets);
+  return {
+    ...entry,
+    statement: scrub(entry.statement),
+    ...(entry.tables
+      ? {
+          tables: entry.tables.map((t) => ({
+            ...t,
+            ...(t.error !== undefined ? { error: scrub(t.error) } : {}),
+          })),
+        }
+      : {}),
+    ...(entry.failures
+      ? {
+          failures: entry.failures.map((f) => ({
+            ...f,
+            error: scrub(f.error),
+          })),
+        }
+      : {}),
+  };
+}
+
 export class TransferLog {
   private readonly filePath: string;
 
@@ -40,32 +74,27 @@ export class TransferLog {
 
   constructor(dir: string) {
     this.filePath = path.join(dir, 'transfer-log.jsonl');
-    fs.mkdirSync(dir, { recursive: true });
+    ensureDir(dir);
   }
 
-  append(entry: TransferLogInput): TransferLogEntry {
-    const full: TransferLogEntry = { ...entry, ts: entry.ts ?? new Date().toISOString() };
-    fs.appendFileSync(this.filePath, JSON.stringify(full) + '\n', 'utf8');
+  append(entry: TransferLogInput, extraSecrets?: readonly string[]): TransferLogEntry {
+    const raw: TransferLogEntry = { ...entry, ts: entry.ts ?? new Date().toISOString() };
+    const full = redactEntry(raw, extraSecrets);
+    appendJsonl(this.filePath, full, { mode: FILE_MODE, maxBytes: DEFAULT_AUDIT_MAX_BYTES });
     return full;
   }
 
   tail(n: number, projectKey?: string, type?: TransferLogType): TransferLogEntry[] {
-    if (!fs.existsSync(this.filePath)) return [];
-    const lines = fs.readFileSync(this.filePath, 'utf8').split('\n');
-    const out: TransferLogEntry[] = [];
-    for (let i = lines.length - 1; i >= 0 && out.length < n; i--) {
-      const line = lines[i]?.trim();
-      if (!line) continue;
-      try {
-        const e = JSON.parse(line) as TransferLogEntry;
-        if (projectKey && e.projectPathKey !== projectKey) continue;
-        if (type && e.type !== type) continue;
-        out.push(e);
-      } catch {
-        // skip corrupted line
-      }
-    }
-    return out.reverse();
+    if (n <= 0) return [];
+    return readJsonlTail<TransferLogEntry>(this.filePath, {
+      limit: n,
+      newestFirst: false,
+      filter: (e) => {
+        if (projectKey && e.projectPathKey !== projectKey) return false;
+        if (type && e.type !== type) return false;
+        return true;
+      },
+    });
   }
 
   clear(projectKey?: string): number {
@@ -87,7 +116,30 @@ export class TransferLog {
         kept.push(t);
       }
     }
-    fs.writeFileSync(this.filePath, kept.length > 0 ? kept.join('\n') + '\n' : '', 'utf8');
+    const dir = path.dirname(this.filePath);
+    ensureDir(dir);
+    const tmp = path.join(dir, `.${path.basename(this.filePath)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+    const payload = kept.length > 0 ? kept.join('\n') + '\n' : '';
+    fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: FILE_MODE });
+    chmodBestEffort(tmp, FILE_MODE);
+    try {
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+    chmodBestEffort(this.filePath, FILE_MODE);
+    if (projectKey === undefined) {
+      try {
+        fs.rmSync(`${this.filePath}.1`, { force: true });
+      } catch {
+        // ignore
+      }
+    }
     return removed;
   }
 }

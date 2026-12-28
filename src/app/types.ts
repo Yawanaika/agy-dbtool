@@ -16,7 +16,9 @@ export interface ConnectionMeta {
   port?: number;
   user?: string;
   database?: string;
+  authDatabase?: string;
   ssl?: boolean;
+  sslRejectUnauthorized?: boolean;
   hasPassword?: boolean;
 }
 

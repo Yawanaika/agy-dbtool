@@ -8,7 +8,7 @@
 import { assertIdent, quoteIdent } from '../../sql-shared/common.js';
 import { openRaw, type SqliteDatabase } from '../../sqlite/index.js';
 import type { ResolvedConnection } from '../../types.js';
-import { safeDefaultExpr } from '../model.js';
+import { safeDefaultExpr, safeFkAction } from '../model.js';
 import type { ForeignKeyEdge } from '../deps.js';
 import type {
   MidType,
@@ -316,8 +316,10 @@ export function createSqliteTransferWriter(
             ? ''
             : ` (${fk.referencedColumns.map((c) => quoteIdent(c)).join(', ')})`;
           let sql = `, FOREIGN KEY (${cols}) REFERENCES ${quoteIdent(fk.referencedTable)}${refs}`;
-          if (fk.onDelete != null && fk.onDelete !== 'NO ACTION') sql += ` ON DELETE ${fk.onDelete}`;
-          if (fk.onUpdate != null && fk.onUpdate !== 'NO ACTION') sql += ` ON UPDATE ${fk.onUpdate}`;
+          const onDelete = safeFkAction(fk.onDelete);
+          const onUpdate = safeFkAction(fk.onUpdate);
+          if (onDelete != null) sql += ` ON DELETE ${onDelete}`;
+          if (onUpdate != null) sql += ` ON UPDATE ${onUpdate}`;
           return sql;
         })
         .join('');
@@ -393,7 +395,9 @@ export function createSqliteTransferWriter(
       db.exec('BEGIN IMMEDIATE');
       try {
         for (const r of rows) {
-          const info = stmt.run(...r);
+          // SQLite 驱动不接受原生 boolean 绑定参数，统一转为 0/1
+          const bound = r.map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v));
+          const info = stmt.run(...bound);
           written += Number(info.changes ?? 0);
         }
         db.exec('COMMIT');

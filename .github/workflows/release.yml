@@ -9,13 +9,20 @@ permissions:
   contents: write
   id-token: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Verify, Publish npm & Create GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -27,8 +34,27 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
+      - name: Verify version & tag alignment
+        run: |
+          node -e "import('agy-plugin-kit/cli').then((m) => m.assertVersionAlignment({ expectedTag: process.env.GITHUB_REF_NAME }))"
+
       - name: Verify (typecheck, build, test)
         run: npm run typecheck && npm run build && npm test
+
+      - name: Resolve prerelease channel
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if echo "$TAG" | grep -qE -- '-dev(\.|[0-9]|$)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=dev" >> "$GITHUB_OUTPUT"
+          elif echo "$TAG" | grep -qE -- '-(alpha|beta|rc)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=beta" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "dist_tag=latest" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish to npm
         env:
@@ -43,9 +69,10 @@ jobs:
             echo "agy-dbtool@${VER} is already published on npm; skipping publish."
             exit 0
           fi
-          npm publish --provenance --access public
+          npm publish --tag "${{ steps.meta.outputs.dist_tag }}" --provenance --access public
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}

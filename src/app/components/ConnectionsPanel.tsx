@@ -40,7 +40,9 @@ interface FormState {
   user: string;
   password: string;
   database: string;
+  authDatabase: string;
   ssl: boolean;
+  sslRejectUnauthorized: boolean;
   url: string;
   urlUser: string;
   urlPassword: string;
@@ -57,7 +59,9 @@ const emptyForm = (): FormState => ({
   user: '',
   password: '',
   database: '',
+  authDatabase: '',
   ssl: false,
+  sslRejectUnauthorized: true,
   url: '',
   urlUser: '',
   urlPassword: '',
@@ -86,13 +90,15 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
       id: c.id,
       kind: c.kind,
       name: c.name ?? '',
-      inputMode: c.mode === 'url' ? 'url' : 'fields',
+      inputMode: c.kind === 'sqlite' ? 'fields' : c.mode === 'url' ? 'url' : 'fields',
       host: c.host ?? '127.0.0.1',
       port: c.port ? String(c.port) : '',
       user: c.user ?? '',
       password: '',
       database: c.database ?? '',
+      authDatabase: c.authDatabase ?? '',
       ssl: c.ssl === true,
+      sslRejectUnauthorized: c.sslRejectUnauthorized !== false,
       url: c.safeUrl ?? '',
       urlUser: '',
       urlPassword: '',
@@ -100,7 +106,8 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
   };
 
   const buildPayload = (f: FormState) => {
-    if (f.inputMode === 'url') {
+    if (f.inputMode === 'url' && f.kind !== 'sqlite') {
+      const fields = f.ssl && !f.sslRejectUnauthorized ? { sslRejectUnauthorized: false } : undefined;
       return {
         id: f.id.trim(),
         kind: f.kind,
@@ -108,6 +115,7 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
         url: f.url.trim() || undefined,
         urlUser: f.urlUser !== '' ? f.urlUser : undefined,
         urlPassword: f.urlPassword !== '' ? f.urlPassword : undefined,
+        ...(fields ? { fields } : {}),
         ssl: f.ssl,
       };
     }
@@ -120,13 +128,15 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
       if (f.user.trim()) fields.user = f.user.trim();
       if (f.password !== '') fields.password = f.password;
       if (f.database.trim()) fields.database = f.database.trim();
+      if (f.kind === 'mongodb' && f.authDatabase.trim()) fields.authDatabase = f.authDatabase.trim();
+      if (f.ssl && !f.sslRejectUnauthorized) fields.sslRejectUnauthorized = false;
     }
     return {
       id: f.id.trim(),
       kind: f.kind,
       name: f.name.trim() || undefined,
       fields,
-      ssl: f.ssl,
+      ssl: f.kind === 'sqlite' ? false : f.ssl,
       clearUrl: f.isEdit,
     };
   };
@@ -391,7 +401,12 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                 onChange={(e) => {
                   const nextKind = e.target.value as DbKind;
                   const info = DB_KINDS.find((k) => k.kind === nextKind);
-                  setForm({ ...form, kind: nextKind, port: info?.defaultPort ?? '' });
+                  setForm({
+                    ...form,
+                    kind: nextKind,
+                    port: info?.defaultPort ?? '',
+                    inputMode: nextKind === 'sqlite' ? 'fields' : form.inputMode,
+                  });
                 }}
               >
                 {DB_KINDS.map((k) => (
@@ -447,6 +462,28 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                     placeholder={form.isEdit ? '(leave blank to keep)' : 'Optional override'}
                     onChange={(e) => setForm({ ...form, urlPassword: e.target.value })}
                   />
+                  <label>{t(locale, 'ssl')}</label>
+                  <label className="row-flex">
+                    <input
+                      type="checkbox"
+                      checked={form.ssl}
+                      onChange={(e) => setForm({ ...form, ssl: e.target.checked })}
+                    />
+                    <span className="muted">TLS / SSL</span>
+                  </label>
+                  {form.ssl && (
+                    <>
+                      <label />
+                      <label className="row-flex">
+                        <input
+                          type="checkbox"
+                          checked={!form.sslRejectUnauthorized}
+                          onChange={(e) => setForm({ ...form, sslRejectUnauthorized: !e.target.checked })}
+                        />
+                        <span className="muted" style={{ fontSize: 11.5 }}>{t(locale, 'sslSkipVerify')}</span>
+                      </label>
+                    </>
+                  )}
                 </>
               ) : form.kind === 'sqlite' ? (
                 <>
@@ -493,6 +530,17 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                     placeholder={form.kind === 'redis' ? '0' : 'optional'}
                     onChange={(e) => setForm({ ...form, database: e.target.value })}
                   />
+                  {form.kind === 'mongodb' && (
+                    <>
+                      <label>{t(locale, 'authDatabase')}</label>
+                      <input
+                        className="input mono"
+                        value={form.authDatabase}
+                        placeholder="admin"
+                        onChange={(e) => setForm({ ...form, authDatabase: e.target.value })}
+                      />
+                    </>
+                  )}
                   <label>{t(locale, 'ssl')}</label>
                   <label className="row-flex">
                     <input
@@ -502,6 +550,19 @@ export const ConnectionsPanel: React.FC<Props> = ({ locale, connections, onChang
                     />
                     <span className="muted">TLS / SSL</span>
                   </label>
+                  {form.ssl && (
+                    <>
+                      <label />
+                      <label className="row-flex">
+                        <input
+                          type="checkbox"
+                          checked={!form.sslRejectUnauthorized}
+                          onChange={(e) => setForm({ ...form, sslRejectUnauthorized: !e.target.checked })}
+                        />
+                        <span className="muted" style={{ fontSize: 11.5 }}>{t(locale, 'sslSkipVerify')}</span>
+                      </label>
+                    </>
+                  )}
                 </>
               )}
             </div>

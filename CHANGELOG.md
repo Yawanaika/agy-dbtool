@@ -2,6 +2,21 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.1] - 2026-12-28
+
+### Security
+- **Dialect-Aware SQL Guard & PG `ro` Enforcement**: Parameterized `lexSql(statement, kind)` by database dialect (eliminating PostgreSQL `#` comment, PG/SQLite `\'` escape, and MySQL/SQLite nested comment / `$tag$` bypasses), tracked parenthesis depth for top-level `WHERE` checks, blocked `set_config`/`dblink`/`LOAD DATA`/`INSTALL PLUGIN`/`BEGIN` escalation paths, and enforced fail-closed read-only sessions in `pg-like.ts`.
+- **Sandboxed `run_script` Isolation**: Froze VM intrinsics in `worker.cjs` and wrapped all host callbacks with strict primitive checks to block host-realm exception escapes; bound script confirmation challenges to the full script source `code`.
+- **Read-Only Contract, Audit & TLS**: Rejected mutating statements on `db_query` even for `rw` connections, passed stored connection secrets as `extraSecrets` into audit & transfer logs, defaulted SSL `rejectUnauthorized` to `true` (with explicit UI opt-out), URL-encoded MongoDB `authDatabase`, stripped private `consoleTabs` from `open_db_console` `structuredContent`, and defaulted `resolveModelProjectPath` to `trustRequestedWhenNoRoots: false`.
+
+### Fixed
+- **Cross-DB Transfer & Adapters**: Fixed Redis transfer premature EOF on expiring keys, module-type value misalignment, and `Buffer` keys; moved Redis `SELECT` out of `READ_COMMANDS` and added per-DB client routing; enabled MySQL `supportBigNumbers`/`bigNumberStrings` for 64-bit `BIGINT` precision; fixed SQLite `boolean` binding, `PRAGMA busy_timeout`, multi-statement `execute()`, `sqlite://` URLs, and SQLite transactions; fixed MySQL `JSON`/comment escaping, MongoDB `boolean` preservation & `find` row caps, PG IPv6 parsing, duplicate columns, cross-table FK merging, and index collisions; validated FK `ON DELETE`/`ON UPDATE` actions against a strict allowlist.
+- **Stores, UI & Shared Kit**: Upgraded to `agy-plugin-kit@^1.2.2`, migrated `TransferLog` to `agy-plugin-kit/io` + `redactText`, fixed `ConnectionStore.redactUrl` colon-password leaks, and resolved frontend state/race bugs across `ConnectionsPanel`, `TransferPanel`, `BrowsePanel`, and `ConsolePanel`.
+- **CI / Release**: Aligned CI to `npm ci --ignore-scripts` and added tag/manifest version alignment & prerelease dist-tag routing to `release.yml`.
+
+### Tests
+- Added `tests/regressions.spec.ts` (+20 tests; 60 total) covering dialect guard bypasses, VM sandbox hardening, Redis/MySQL/SQLite/Mongo/PG adapter & transfer fixes, and audit redaction.
+
 ## [1.2.0] - 2026-12-27
 
 ### Changed

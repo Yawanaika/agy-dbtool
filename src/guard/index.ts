@@ -33,10 +33,10 @@ export const SQL_READ_HEADS: ReadonlySet<string> = new Set([
 ]);
 
 const SQL_DDL_RE =
-  /^\s*(drop|truncate|alter|create|rename|comment|grant|revoke|vacuum|reindex|attach|detach|copy)\b/i;
+  /^\s*(drop|truncate|alter|create|rename|comment|grant|revoke|vacuum|reindex|attach|detach|copy|cluster|reassign|refresh|import)\b/i;
 const SQL_DML_RE = /^\s*(insert|update|delete|merge|replace|upsert|call|do)\b/i;
 const SQL_MAINT_RE =
-  /^\s*(shutdown|startup|analyze|optimize|check\s+table|repair|lock|unlock|kill|flush|reset|discard|prepare|deallocate|execute)\b/i;
+  /^\s*(shutdown|startup|analyze|optimize|check\s+table|repair|lock|unlock|kill|flush|reset|discard|prepare|deallocate|execute|load|install|uninstall|handler|begin|start|commit|rollback|savepoint)\b/i;
 
 const SQL_INTO_FILE_RE = /\binto\s+(outfile|dumpfile)\b/i;
 const SQL_COPY_PROGRAM_RE = /\bcopy\b[\s\S]*\b(?:to|from)\s+program\b/i;
@@ -44,9 +44,9 @@ const SQL_LOCKING_READ_RE = /\bfor\s+(?:update|no\s+key\s+update)\b/i;
 const SQL_WRITE_BODY_RE =
   /\b(insert|update|delete|merge|drop|alter|truncate|replace|create|grant|revoke|attach|detach)\b/i;
 const SQL_DANGEROUS_FUNC_RE =
-  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_stat_file|lo_import|lo_export|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|load_extension|load_file)\s*\(/i;
+  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_ls_waldir|pg_ls_logdir|pg_ls_tmpdir|pg_stat_file|pg_file_write|pg_execute_server_program|lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|dblink|dblink_exec|dblink_connect|load_extension|load_file)\s*\(/i;
 const SQL_MUTATING_FUNC_RE =
-  /\b(lo_import|lo_export|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|load_extension)\s*\(/i;
+  /\b(lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_file_write|pg_execute_server_program|set_config|dblink|dblink_exec|dblink_connect|load_extension)\s*\(/i;
 
 const REDIS_READ_ONLY_DANGEROUS: ReadonlySet<string> = new Set(['KEYS', 'SORT_RO']);
 
@@ -73,8 +73,10 @@ const MONGO_WRITE_OPS: ReadonlySet<string> = new Set([
 const MONGO_DANGEROUS_EXTRA: ReadonlySet<string> = new Set(['drop']);
 
 export interface LexedSql {
-  /** 注释已剥离（保留 MySQL 条件注释正文），字符串与引号标识符已替换，适合关键字/WHERE/多语句检测 */
+  /** 注释已剥离（MySQL 保留条件注释正文），字符串与引号标识符已替换，适合关键字/多语句检测 */
   code: string;
+  /** 仅包含括号深度为 0 的顶层代码（屏蔽子查询内 WHERE 等子句） */
+  topLevelCode: string;
   /** 注释已剥离、字符串已替换，但保留双引号/反引号内标识符名称，适合危险函数名检测 */
   identCode: string;
   /** 首个有效关键字（小写） */
@@ -84,26 +86,36 @@ export interface LexedSql {
 }
 
 /**
- * 轻量 SQL 词法剥离器：
- * - 区分 '...'、\"...\"、`...`、PostgreSQL $tag$...$tag$（含 $$...$$）；
- * - 剥离 --、# 行注释与普通 /* ... *\/ 块注释；
- * - 保留 MySQL 可执行条件注释 /*!50000 ... *\/ 的正文，确保其中的危险 SQL 无法绕过检测。
+ * 方言感知轻量 SQL 词法剥离器：
+ * - MySQL：支持 `#` 行注释、`/*!...*\/` 可执行条件注释正文保留、`\'`/`\"` 反斜杠转义，不支持嵌套块注释与美元引号；
+ * - PostgreSQL：支持嵌套 `/* /* *\/ *\/` 块注释、`$tag$...$tag$` 美元引号与 `E'...'` 转义串，普通 `'...'` 不处理反斜杠转义、不支持 `#` 行注释与条件注释；
+ * - SQLite：标准 `--` / 非嵌套 `/* ... *\/`、无 `#` 行注释、无反斜杠转义、无美元引号；
+ * - 跟踪括号深度并输出 `topLevelCode`，防止子查询内的 `WHERE` 绕过无 WHERE 的 DELETE/UPDATE 检测。
  */
-export function lexSql(statement: string): LexedSql {
+export function lexSql(statement: string, kind: DbKind = 'mysql'): LexedSql {
+  const isMysql = kind === 'mysql';
+  const isPg = kind === 'postgresql';
   const len = statement.length;
   const codeOut: string[] = [];
+  const topLevelOut: string[] = [];
   const identOut: string[] = [];
   let i = 0;
   let inConditionalComment = false;
+  let parenDepth = 0;
+
+  const pushCode = (s: string): void => {
+    codeOut.push(s);
+    if (parenDepth === 0) topLevelOut.push(s);
+  };
 
   while (i < len) {
     const ch = statement[i]!;
     const next = i + 1 < len ? statement[i + 1]! : '';
 
     // 处于 MySQL 条件注释内部时，遇到 */ 结束条件注释（只吃掉结束符本身）
-    if (inConditionalComment && ch === '*' && next === '/') {
+    if (isMysql && inConditionalComment && ch === '*' && next === '/') {
       inConditionalComment = false;
-      codeOut.push(' ');
+      pushCode(' ');
       identOut.push(' ');
       i += 2;
       continue;
@@ -113,53 +125,63 @@ export function lexSql(statement: string): LexedSql {
     if (ch === '-' && next === '-') {
       i += 2;
       while (i < len && statement[i] !== '\n') i += 1;
-      codeOut.push(' ');
+      pushCode(' ');
       identOut.push(' ');
       continue;
     }
 
-    // MySQL 单行注释 # ...
-    if (ch === '#') {
+    // MySQL 单行注释 # ...（仅 MySQL；PostgreSQL 中 # 为运算符，SQLite 不支持）
+    if (isMysql && ch === '#') {
       i += 1;
       while (i < len && statement[i] !== '\n') i += 1;
-      codeOut.push(' ');
+      pushCode(' ');
       identOut.push(' ');
       continue;
     }
 
     // 块注释 /* ... */ 与 MySQL 条件注释 /*!50000 ... */
     if (ch === '/' && next === '*') {
-      if (i + 2 < len && statement[i + 2] === '!') {
+      if (isMysql && i + 2 < len && statement[i + 2] === '!') {
         // MySQL 可执行条件注释：剥离 /*! 及紧随的版本号数字，保留正文参与词法分析
         i += 3;
         while (i < len && statement[i]! >= '0' && statement[i]! <= '9') i += 1;
         inConditionalComment = true;
-        codeOut.push(' ');
+        pushCode(' ');
         identOut.push(' ');
         continue;
       }
-      // 普通块注释（支持 PostgreSQL 嵌套块注释深度计数）
-      let depth = 1;
-      i += 2;
-      while (i < len && depth > 0) {
-        if (statement[i] === '/' && statement[i + 1] === '*') {
-          depth += 1;
-          i += 2;
-        } else if (statement[i] === '*' && statement[i + 1] === '/') {
-          depth -= 1;
-          i += 2;
-        } else {
-          i += 1;
+      // 普通块注释：仅 PostgreSQL 支持嵌套 /* /* */ */，MySQL/SQLite 在首个 */ 即闭合
+      if (isPg) {
+        let depth = 1;
+        i += 2;
+        while (i < len && depth > 0) {
+          if (statement[i] === '/' && statement[i + 1] === '*') {
+            depth += 1;
+            i += 2;
+          } else if (statement[i] === '*' && statement[i + 1] === '/') {
+            depth -= 1;
+            i += 2;
+          } else {
+            i += 1;
+          }
         }
+      } else {
+        const end = statement.indexOf('*/', i + 2);
+        i = end >= 0 ? end + 2 : len;
       }
-      codeOut.push(' ');
+      pushCode(' ');
       identOut.push(' ');
       continue;
     }
 
-    // 单引号字符串 '...'（支持 '' 和 \' 转义）
-    if (ch === "'") {
-      i += 1;
+    // PostgreSQL E'...' / e'...' 转义字符串（仅在其前非标识符字符时启用反斜杠转义）
+    if (
+      isPg &&
+      (ch === 'E' || ch === 'e') &&
+      next === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(statement[i - 1]!))
+    ) {
+      i += 2;
       while (i < len) {
         const c = statement[i]!;
         if (c === '\\' && i + 1 < len) {
@@ -176,18 +198,42 @@ export function lexSql(statement: string): LexedSql {
         }
         i += 1;
       }
-      codeOut.push(" ' ' ");
+      pushCode(" ' ' ");
       identOut.push(" ' ' ");
       continue;
     }
 
-    // 双引号标识符或 MySQL 字符串 "..."（支持 "" 和 \" 转义）
+    // 单引号字符串 '...'（仅 MySQL 支持 \' 反斜杠转义；PostgreSQL/SQLite 仅支持 '' 转义）
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        const c = statement[i]!;
+        if (isMysql && c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (statement[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      pushCode(" ' ' ");
+      identOut.push(" ' ' ");
+      continue;
+    }
+
+    // 双引号标识符或 MySQL 字符串 "..."（仅 MySQL 支持 \" 反斜杠转义；PG/SQLite 仅 ""）
     if (ch === '"') {
       i += 1;
       const identBuf: string[] = [];
       while (i < len) {
         const c = statement[i]!;
-        if (c === '\\' && i + 1 < len) {
+        if (isMysql && c === '\\' && i + 1 < len) {
           identBuf.push(statement[i + 1]!);
           i += 2;
           continue;
@@ -204,7 +250,7 @@ export function lexSql(statement: string): LexedSql {
         identBuf.push(c);
         i += 1;
       }
-      codeOut.push(' _q_ ');
+      pushCode(' _q_ ');
       identOut.push(' ', identBuf.join(''), ' ');
       continue;
     }
@@ -227,39 +273,57 @@ export function lexSql(statement: string): LexedSql {
         identBuf.push(c);
         i += 1;
       }
-      codeOut.push(' _id_ ');
+      pushCode(' _id_ ');
       identOut.push(' ', identBuf.join(''), ' ');
       continue;
     }
 
-    // PostgreSQL 美元引号字符串 $tag$...$tag$（排除 $1 等参数占位符：tag 必须为空或以字母/下划线开头）
-    if (ch === '$') {
+    // PostgreSQL 美元引号字符串 $tag$...$tag$（仅 PostgreSQL；排除 $1 等参数占位符）
+    if (isPg && ch === '$') {
       const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(statement.slice(i));
       if (m) {
         const tag = m[0];
         const endIdx = statement.indexOf(tag, i + tag.length);
         i = endIdx >= 0 ? endIdx + tag.length : len;
-        codeOut.push(" ' ' ");
+        pushCode(" ' ' ");
         identOut.push(" ' ' ");
         continue;
       }
     }
 
-    codeOut.push(ch);
+    if (ch === '(') {
+      if (parenDepth === 0) topLevelOut.push(' ');
+      parenDepth += 1;
+      codeOut.push(ch);
+      identOut.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      if (parenDepth === 0) topLevelOut.push(' ');
+      codeOut.push(ch);
+      identOut.push(ch);
+      i += 1;
+      continue;
+    }
+
+    pushCode(ch);
     identOut.push(ch);
     i += 1;
   }
 
   const code = codeOut.join('');
+  const topLevelCode = topLevelOut.join('');
   const identCode = identOut.join('');
   const mHead = /^[\s(]*([a-zA-Z_]+)/.exec(code.trim());
   const head = mHead?.[1]?.toLowerCase() ?? '';
   const hasMultiStatement = /;\s*\S/.test(code);
-  return { code, identCode, head, hasMultiStatement };
+  return { code, topLevelCode, identCode, head, hasMultiStatement };
 }
 
-export function sqlHead(statement: string): string {
-  return lexSql(statement).head;
+export function sqlHead(statement: string, kind: DbKind = 'mysql'): string {
+  return lexSql(statement, kind).head;
 }
 
 export function statementHash(statement: string): string {
@@ -269,11 +333,11 @@ export function statementHash(statement: string): string {
 export function classifyStatement(kind: DbKind, statement: string, op: 'query' | 'execute'): GuardVerdict {
   if (kind === 'redis') return classifyRedis(statement, op);
   if (kind === 'mongodb') return classifyMongo(statement, op);
-  return classifySql(statement, op);
+  return classifySql(statement, op, kind);
 }
 
-function classifySql(statement: string, op: 'query' | 'execute'): GuardVerdict {
-  const { code, identCode, head, hasMultiStatement } = lexSql(statement);
+function classifySql(statement: string, op: 'query' | 'execute', kind: DbKind): GuardVerdict {
+  const { code, topLevelCode, identCode, head, hasMultiStatement } = lexSql(statement, kind);
   if (head === '') {
     return { level: 'danger', mutates: true, reason: '无法解析语句关键字，按危险语句处理' };
   }
@@ -342,9 +406,9 @@ function classifySql(statement: string, op: 'query' | 'execute'): GuardVerdict {
     return { level: 'danger', mutates: true, reason: 'DDL 不可回滚（隐式提交），可能破坏表结构或数据' };
   }
 
-  // 8. DML（无 WHERE 的 DELETE / UPDATE 升级为 danger）
+  // 8. DML（无顶层 WHERE 的 DELETE / UPDATE 升级为 danger，屏蔽子查询内 WHERE 绕过）
   if (SQL_DML_RE.test(code)) {
-    if ((head === 'delete' || head === 'update') && !/\bwhere\b/i.test(code)) {
+    if ((head === 'delete' || head === 'update') && !/\bwhere\b/i.test(topLevelCode)) {
       return {
         level: 'danger',
         mutates: true,
@@ -362,10 +426,11 @@ function classifySql(statement: string, op: 'query' | 'execute'): GuardVerdict {
     return { level: 'danger', mutates: true, reason: '维护/管理命令影响服务器状态，需要确认' };
   }
 
+  // 10. fail-closed：未识别语句按危险语句处理，禁止静默绕过确认
   if (op === 'query') {
     return { level: 'danger', mutates: true, reason: `只读通道（query）出现非读取语句（${head}），需要确认` };
   }
-  return { level: 'warning', mutates: true, reason: `未识别的语句类型（${head}），请确认后执行` };
+  return { level: 'danger', mutates: true, reason: `未识别的语句类型（${head}），按危险语句处理，需要确认` };
 }
 
 function classifyRedis(statement: string, op: 'query' | 'execute'): GuardVerdict {

@@ -40,11 +40,11 @@ interface TabRuntime {
 /** 严格只读 SQL 起始关键字（与后端 guard 保持一致，不含 use / set） */
 const SQL_READ_HEADS = new Set(['select', 'with', 'show', 'describe', 'desc', 'explain', 'help', 'table', 'pragma']);
 
-/** 完整 Redis 读命令白名单（与后端 src/adapters/redis/index.ts READ_COMMANDS 对齐） */
+/** 完整 Redis 读命令白名单（与后端 src/adapters/redis/index.ts READ_COMMANDS 对齐；不含 SELECT） */
 const REDIS_READ_COMMANDS = new Set([
   'GET', 'MGET', 'EXISTS', 'TYPE', 'HGET', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN',
   'LRANGE', 'LLEN', 'SMEMBERS', 'SCARD', 'SISMEMBER', 'ZRANGE', 'ZSCORE',
-  'ZCARD', 'ZRANK', 'XLEN', 'XRANGE', 'SCAN', 'DBSIZE', 'INFO', 'SELECT',
+  'ZCARD', 'ZRANK', 'XLEN', 'XRANGE', 'SCAN', 'DBSIZE', 'INFO',
   'TTL', 'PTTL', 'GETRANGE', 'STRLEN', 'OBJECT', 'MEMORY',
 ]);
 
@@ -145,6 +145,33 @@ export const ConsolePanel: React.FC<Props> = ({
   const [showHistory, setShowHistory] = useState(false);
   const [schemaCache, setSchemaCache] = useState<Record<string, Record<string, string[]>>>({});
   const appliedInitialRef = useRef<string>('');
+  const hydratedSavedRef = useRef<boolean>(Boolean(savedTabs && savedTabs.length > 0));
+  const dirtyTabsRef = useRef<boolean>(false);
+
+  // 当 open_db_console 剥离 consoleTabs 后由 app_state 异步回填时，在不覆盖用户新编辑的前提下水合历史标签
+  useEffect(() => {
+    if (hydratedSavedRef.current || dirtyTabsRef.current) return;
+    if (savedTabs && savedTabs.length > 0) {
+      hydratedSavedRef.current = true;
+      const targetActive =
+        savedActiveId && savedTabs.some((tb) => tb.id === savedActiveId) ? savedActiveId : savedTabs[0]!.id;
+      const hydrated =
+        initialSql || initialConnId
+          ? savedTabs.map((tb) =>
+              tb.id === targetActive
+                ? {
+                    ...tb,
+                    ...(initialConnId && grantMap.has(initialConnId) ? { connId: initialConnId } : {}),
+                    ...(initialSql ? { sql: initialSql, mode: 'sql' as const } : {}),
+                  }
+                : tb,
+            )
+          : savedTabs;
+      setTabs(hydrated);
+      setActiveId(targetActive);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedTabs, savedActiveId]);
 
   const activeTab = tabs.find((tb) => tb.id === activeId) ?? tabs[0]!;
   const activeRt: TabRuntime = runtime[activeTab.id] ?? { running: false, page: 0 };
@@ -205,8 +232,9 @@ export const ConsolePanel: React.FC<Props> = ({
 
   const editorSchema = schemaCacheKey ? schemaCache[schemaCacheKey] : undefined;
 
-  // Persist tabs lazily to server ui-state.json
+  // Persist tabs lazily to server ui-state.json（仅在用户修改后落盘，避免初始默认空白标签覆盖服务端持久标签）
   useEffect(() => {
+    if (!dirtyTabsRef.current) return;
     const timer = setTimeout(() => {
       void bridge.callTool('app_state', {
         op: 'patch_ui',
@@ -217,6 +245,7 @@ export const ConsolePanel: React.FC<Props> = ({
   }, [tabs, activeId]);
 
   const updateTab = (id: string, patch: Partial<SavedConsoleTab>) => {
+    dirtyTabsRef.current = true;
     setTabs((prev) => prev.map((tb) => (tb.id === id ? { ...tb, ...patch } : tb)));
   };
 
@@ -225,6 +254,7 @@ export const ConsolePanel: React.FC<Props> = ({
   };
 
   const addTab = () => {
+    dirtyTabsRef.current = true;
     const id = `tab-${Date.now()}`;
     const next: SavedConsoleTab = {
       id,
@@ -241,6 +271,7 @@ export const ConsolePanel: React.FC<Props> = ({
 
   const closeTab = async (id: string) => {
     if (tabs.length <= 1) return;
+    dirtyTabsRef.current = true;
     const txToken = runtime[id]?.txToken;
     if (txToken) {
       await bridge.callTool('app_console', { op: 'tx_rollback', sessionToken: txToken });
@@ -356,7 +387,10 @@ export const ConsolePanel: React.FC<Props> = ({
     }
 
     const histEntry = { ts: new Date().toISOString(), sql: text.slice(0, 2000), ok: res.ok, durationMs };
-    updateTab(tabId, { history: [...activeTab.history.slice(-49), histEntry] });
+    dirtyTabsRef.current = true;
+    setTabs((prev) =>
+      prev.map((tb) => (tb.id === tabId ? { ...tb, history: [...tb.history.slice(-49), histEntry] } : tb)),
+    );
 
     if (!res.ok) {
       updateRt(tabId, {
@@ -441,7 +475,21 @@ export const ConsolePanel: React.FC<Props> = ({
       await navigator.clipboard.writeText(out);
       onToast(locale === 'zh' ? `已复制 ${fmt.toUpperCase()} 到剪贴板` : `Copied ${fmt.toUpperCase()} to clipboard`);
     } catch {
-      onToast('Clipboard unavailable');
+      try {
+        const mime = fmt === 'json' ? 'application/json;charset=utf-8' : 'text/csv;charset=utf-8';
+        const blob = new Blob([out], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `query-result-${Date.now()}.${fmt}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        onToast(locale === 'zh' ? `已下载 ${fmt.toUpperCase()} 文件` : `Downloaded ${fmt.toUpperCase()} file`);
+      } catch {
+        onToast(locale === 'zh' ? '剪贴板与下载均不可用' : 'Clipboard and download unavailable');
+      }
     }
   };
 
@@ -460,7 +508,7 @@ export const ConsolePanel: React.FC<Props> = ({
   const canTx =
     activeGrant === 'rw' &&
     activeTab.mode === 'sql' &&
-    (activeConn?.kind === 'mysql' || activeConn?.kind === 'postgresql');
+    (activeConn?.kind === 'mysql' || activeConn?.kind === 'postgresql' || activeConn?.kind === 'sqlite');
   const isSlowQuery = activeRt.durationMs !== undefined && activeRt.durationMs >= SLOW_QUERY_MS;
 
   return (
@@ -679,7 +727,7 @@ export const ConsolePanel: React.FC<Props> = ({
                   <tr>
                     {activeRt.result.columns.map((col, ci) => (
                       <th
-                        key={col}
+                        key={`${col}-${ci}`}
                         className="mono"
                         style={{ cursor: 'pointer' }}
                         onClick={() => {

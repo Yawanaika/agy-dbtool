@@ -357,6 +357,8 @@ describe('run_script sandbox isolation, confirmation passthrough, and session ad
     try {
       service.createConnection({ id: 'sdb', kind: 'sqlite', fields: { database: dbPath } });
       service.grant('/proj/s', 'sdb', 'rw');
+      // 显式绑定当前活动项目（trustRequestedWhenNoRoots: false 禁止未声明 roots 时轻信模型传入的 project_path）
+      service.patchUiState({ activeProject: '/proj/s' });
 
       // 1. Sandbox prototype escape blocked (host `process` unreachable)
       const escapeRes = await service.runScript(

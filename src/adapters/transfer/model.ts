@@ -167,6 +167,27 @@ export function safeDefaultExpr(raw: string): string | null {
   return null;
 }
 
+const ALLOWED_FK_ACTIONS: ReadonlySet<string> = new Set([
+  'CASCADE',
+  'SET NULL',
+  'RESTRICT',
+  'NO ACTION',
+  'SET DEFAULT',
+]);
+
+/** 外键参照动作白名单校验（防 SQL 注入；缺省或 NO ACTION 返回 null 表示省略） */
+export function safeFkAction(raw: string | undefined): string | null {
+  if (raw == null) return null;
+  const normalized = raw.trim().toUpperCase().replace(/\s+/g, ' ');
+  if (normalized === '' || normalized === 'NO ACTION') return null;
+  if (!ALLOWED_FK_ACTIONS.has(normalized)) {
+    throw new Error(
+      `非法外键参照动作: ${JSON.stringify(raw)}（仅允许 CASCADE/SET NULL/RESTRICT/NO ACTION/SET DEFAULT）`,
+    );
+  }
+  return normalized;
+}
+
 /** 传输读写端库/模式定位（database = 对象树第一层节点名——mysql/postgresql/mongodb=库名；
  *  schema = 第二层仅 postgresql 有值。全缺省 = 连接默认上下文，行为与不传完全一致） */
 export interface TransferLocator {

@@ -107,7 +107,7 @@ export const BrowsePanel: React.FC<Props> = ({
 
   const [searchConn, setSearchConn] = useState<string>('');
   const [searchKw, setSearchKw] = useState<string>('');
-  const [searchHits, setSearchHits] = useState<TableSearchHit[] | null>(null);
+  const [searchHits, setSearchHits] = useState<{ connId: string; hits: TableSearchHit[] } | null>(null);
 
   const [tabs, setTabs] = useState<BrowseTab[]>([]);
   const [activeTabKey, setActiveTabKey] = useState<string>('');
@@ -248,7 +248,7 @@ export const BrowsePanel: React.FC<Props> = ({
       limit: 100,
     });
     if (res.ok && res.data) {
-      setSearchHits(res.data);
+      setSearchHits({ connId: targetConn, hits: res.data });
     } else {
       onToast(res.error ?? 'Search failed');
     }
@@ -265,7 +265,12 @@ export const BrowsePanel: React.FC<Props> = ({
   ) => {
     const seq = (reqSeqRef.current[tabKey] ?? 0) + 1;
     reqSeqRef.current[tabKey] = seq;
-    setTabs((prev) => prev.map((tb) => (tb.key === tabKey ? { ...tb, loading: true, error: undefined } : tb)));
+    setCellExpanded(false);
+    setTabs((prev) =>
+      prev.map((tb) =>
+        tb.key === tabKey ? { ...tb, loading: true, error: undefined, selectedCell: undefined } : tb,
+      ),
+    );
     const activeFilters = appliedFilters.filter((f) => f.enabled && f.column);
     const offset = page * pageSize;
     const res =
@@ -396,16 +401,28 @@ export const BrowsePanel: React.FC<Props> = ({
     setTabs((prev) => prev.map((tb) => (tb.key === activeTab.key ? updater(tb) : tb)));
   };
 
-  const formatDbSeg = (database?: string): string => {
+  const formatDbSeg = (database: string | undefined, kind: ConnectionMeta['kind']): string => {
     if (!database) return '';
-    return database.split('.').map(encSeg).join('/');
+    // 仅 PostgreSQL 用 "db.schema" 两段表示，其余库名中的 '.' 属字面字符不可拆分
+    if (kind === 'postgresql') return database.split('.').map(encSeg).join('/');
+    return encSeg(database);
   };
 
-  const makeTableToken = (connId: string, database: string | undefined, table: string): string =>
-    `@db:${encSeg(connId)}/${database ? formatDbSeg(database) + '/' : ''}${encSeg(table)}`;
+  const makeTableToken = (
+    connId: string,
+    kind: ConnectionMeta['kind'],
+    database: string | undefined,
+    table: string,
+  ): string => `@db:${encSeg(connId)}/${database ? formatDbSeg(database, kind) + '/' : ''}${encSeg(table)}`;
 
-  const makeColToken = (connId: string, database: string | undefined, table: string, col: string): string =>
-    `@col:${encSeg(connId)}/${database ? formatDbSeg(database) + '/' : ''}${encSeg(table)}/${encSeg(col)}`;
+  const makeColToken = (
+    connId: string,
+    kind: ConnectionMeta['kind'],
+    database: string | undefined,
+    table: string,
+    col: string,
+  ): string =>
+    `@col:${encSeg(connId)}/${database ? formatDbSeg(database, kind) + '/' : ''}${encSeg(table)}/${encSeg(col)}`;
 
   const buildRowToken = (tb: BrowseTab, rowIdx: number): string | null => {
     if (tb.kind === 'redis' || !tb.data) return null;
@@ -423,12 +440,16 @@ export const BrowsePanel: React.FC<Props> = ({
       const idx = tb.data.columns.indexOf(pk);
       if (idx < 0) return null;
       const val = row[idx];
-      if (val === null || (typeof val === 'string' && (val.startsWith('[BLOB ') || val.includes('[已截断]')))) {
+      if (
+        val === null ||
+        (typeof val === 'string' &&
+          (val.startsWith('[BLOB ') || val.includes('[已截断]') || val.includes('[截断')))
+      ) {
         return null;
       }
       pairs.push(`${encSeg(pk)}=${encSeg(String(val))}`);
     }
-    return `@row:${encSeg(tb.connId)}/${tb.database ? formatDbSeg(tb.database) + '/' : ''}${encSeg(tb.table)}/${pairs.join('&')}`;
+    return `@row:${encSeg(tb.connId)}/${tb.database ? formatDbSeg(tb.database, tb.kind) + '/' : ''}${encSeg(tb.table)}/${pairs.join('&')}`;
   };
 
   if (authConns.length === 0) {
@@ -496,14 +517,14 @@ export const BrowsePanel: React.FC<Props> = ({
           {searchHits !== null ? (
             <div>
               <div className="row-flex" style={{ justifyContent: 'space-between', padding: '2px 4px', fontSize: 11 }}>
-                <span className="muted">{searchHits.length} hits</span>
+                <span className="muted">{searchHits.hits.length} hits ({searchHits.connId})</span>
                 <button className="btn btn-sm" onClick={() => setSearchHits(null)}>
                   {t(locale, 'close')}
                 </button>
               </div>
-              {searchHits.map((h, i) => {
-                const cid = searchConn || authConns[0]!.id;
-                const conn = authConns.find((c) => c.id === cid)!;
+              {searchHits.hits.map((h, i) => {
+                const conn = authConns.find((c) => c.id === searchHits.connId);
+                if (!conn) return null;
                 const loc = h.schema ? `${h.database}.${h.schema}` : h.database;
                 return (
                   <div
@@ -581,7 +602,7 @@ export const BrowsePanel: React.FC<Props> = ({
                                                 title={t(locale, 'attachContext')}
                                                 onClick={(e) => {
                                                   e.stopPropagation();
-                                                  void attachRef(`@${tbl.name}`, makeTableToken(c.id, loc, tbl.name));
+                                                  void attachRef(`@${tbl.name}`, makeTableToken(c.id, c.kind, loc, tbl.name));
                                                 }}
                                               >
                                                 @
@@ -613,7 +634,7 @@ export const BrowsePanel: React.FC<Props> = ({
                                       title={t(locale, 'attachContext')}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        void attachRef(`@${tbl.name}`, makeTableToken(c.id, db, tbl.name));
+                                        void attachRef(`@${tbl.name}`, makeTableToken(c.id, c.kind, db, tbl.name));
                                       }}
                                     >
                                       @
@@ -690,7 +711,7 @@ export const BrowsePanel: React.FC<Props> = ({
                   className="at-btn"
                   title={t(locale, 'attachContext')}
                   onClick={() =>
-                    void attachRef(`@${activeTab.table}`, makeTableToken(activeTab.connId, activeTab.database, activeTab.table))
+                    void attachRef(`@${activeTab.table}`, makeTableToken(activeTab.connId, activeTab.kind, activeTab.database, activeTab.table))
                   }
                 >
                   @
@@ -928,7 +949,7 @@ export const BrowsePanel: React.FC<Props> = ({
                         onDoubleClick={() =>
                           void attachRef(
                             `@${activeTab.table}.${col.name}`,
-                            makeColToken(activeTab.connId, activeTab.database, activeTab.table, col.name),
+                            makeColToken(activeTab.connId, activeTab.kind, activeTab.database, activeTab.table, col.name),
                           )
                         }
                       >
@@ -939,7 +960,7 @@ export const BrowsePanel: React.FC<Props> = ({
                             onClick={() =>
                               void attachRef(
                                 `@${activeTab.table}.${col.name}`,
-                                makeColToken(activeTab.connId, activeTab.database, activeTab.table, col.name),
+                                makeColToken(activeTab.connId, activeTab.kind, activeTab.database, activeTab.table, col.name),
                               )
                             }
                           >
@@ -960,14 +981,14 @@ export const BrowsePanel: React.FC<Props> = ({
                 <table className="data-grid">
                   <thead>
                     <tr>
-                      {activeTab.data.columns.map((col) => (
+                      {activeTab.data.columns.map((col, ci) => (
                         <th
-                          key={col}
+                          key={`${col}-${ci}`}
                           className="mono"
                           onDoubleClick={() =>
                             void attachRef(
                               `@${activeTab.table}.${col}`,
-                              makeColToken(activeTab.connId, activeTab.database, activeTab.table, col),
+                              makeColToken(activeTab.connId, activeTab.kind, activeTab.database, activeTab.table, col),
                             )
                           }
                         >
@@ -977,7 +998,7 @@ export const BrowsePanel: React.FC<Props> = ({
                             onClick={() =>
                               void attachRef(
                                 `@${activeTab.table}.${col}`,
-                                makeColToken(activeTab.connId, activeTab.database, activeTab.table, col),
+                                makeColToken(activeTab.connId, activeTab.kind, activeTab.database, activeTab.table, col),
                               )
                             }
                           >

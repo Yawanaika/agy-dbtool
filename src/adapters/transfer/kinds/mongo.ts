@@ -44,13 +44,17 @@ function bsonToMid(v: unknown, M: MongoRaw['M']): MidType | null {
 }
 
 /** 行值保真转换（读端）：按列 midType 目标形态输出 */
-function bsonToCell(v: unknown, midType: MidType, M: MongoRaw['M']): TransferCell {
+export function bsonToCell(v: unknown, midType: MidType, M: MongoRaw['M']): TransferCell {
   if (v === null || v === undefined) return null;
+  if (typeof v === 'boolean') return v;
   if (v instanceof M.ObjectId) return v.toHexString();
-  if (v instanceof Date) return v.toISOString();
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? String(v) : v.toISOString();
   if (v instanceof M.Long) return v.toBigInt();
   if (v instanceof M.Decimal128) return v.toString();
-  if (v instanceof M.Binary) return new Uint8Array(v.buffer.buffer, v.buffer.byteOffset, v.buffer.byteLength);
+  if (v instanceof M.Binary) {
+    const len = typeof v.position === 'number' ? v.position : v.buffer.byteLength;
+    return new Uint8Array(v.buffer.buffer, v.buffer.byteOffset, len);
+  }
   if (Array.isArray(v) || (typeof v === 'object' && v !== null)) return JSON.stringify(v);
   if (typeof v === 'bigint') return v;
   if (typeof v === 'number') {
@@ -149,33 +153,51 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
     if (cached) return cached;
     const coll = db.collection(name);
     const sample = (await coll.find({}).limit(SAMPLE_LIMIT).toArray()) as Record<string, unknown>[];
-    // 字段并集（首次出现顺序）+ 类型推断（首个非 null 类型）
-    const cols = new Map<string, MidType>();
+    // 字段并集（首次出现顺序）+ 类型推断（首个非 null 类型；避免首条文档字段为 null 锁死为 string）
+    const cols = new Map<string, MidType | null>();
     const present = new Map<string, number>();
     const decimalCols = new Map<string, { precision: number; scale: number }>();
     for (const doc of sample) {
       for (const [k, v] of Object.entries(doc)) {
+        const inferred = bsonToMid(v, M);
         if (!cols.has(k)) {
-          cols.set(k, bsonToMid(v, M) ?? 'string');
+          cols.set(k, inferred);
           present.set(k, 0);
+        } else if (cols.get(k) === null && inferred !== null) {
+          cols.set(k, inferred);
         }
         if (v !== null && v !== undefined) present.set(k, (present.get(k) ?? 0) + 1);
-        if (v instanceof M.Decimal128) decimalCols.set(k, decimalParts(v.toString()) ?? { precision: 38, scale: 10 });
+        if (v instanceof M.Decimal128) {
+          const nextDec = decimalParts(v.toString()) ?? { precision: 38, scale: 10 };
+          const prevDec = decimalCols.get(k);
+          decimalCols.set(
+            k,
+            prevDec
+              ? {
+                  precision: Math.max(prevDec.precision, nextDec.precision),
+                  scale: Math.max(prevDec.scale, nextDec.scale),
+                }
+              : nextDec,
+          );
+        }
       }
     }
     if (!cols.has('_id')) {
       cols.set('_id', 'string');
       present.set('_id', 0);
     }
-    const columns: TransferColumn[] = [...cols.entries()].map(([fieldName, midType]) => ({
-      name: fieldName,
-      midType,
-      sourceType: midType === 'json' ? 'object|array (inferred)' : `${midType} (inferred)`,
-      // 抽样缺失 = 可空；样本为空时按可空（required 从无样本推断不安全）；_id 恒非空
-      nullable: fieldName === '_id' ? false : sample.length === 0 || (present.get(fieldName) ?? 0) < sample.length,
-      primaryKey: fieldName === '_id',
-      ...(decimalCols.has(fieldName) ? decimalCols.get(fieldName)! : {}),
-    }));
+    const columns: TransferColumn[] = [...cols.entries()].map(([fieldName, rawMidType]) => {
+      const midType: MidType = rawMidType ?? 'string';
+      return {
+        name: fieldName,
+        midType,
+        sourceType: midType === 'json' ? 'object|array (inferred)' : `${midType} (inferred)`,
+        // 抽样缺失 = 可空；样本为空时按可空（required 从无样本推断不安全）；_id 恒非空
+        nullable: fieldName === '_id' ? false : sample.length === 0 || (present.get(fieldName) ?? 0) < sample.length,
+        primaryKey: fieldName === '_id',
+        ...(decimalCols.has(fieldName) ? decimalCols.get(fieldName)! : {}),
+      };
+    });
     const resTable: TransferTable = { name, columns };
     describeCache.set(name, resTable);
     return resTable;
@@ -199,7 +221,7 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
     },
 
     shardKey: async (name) => {
-      // _id 是 mongo 唯一可靠的分片键；全集合巡检类型唯一才可用——防止混 BSON 类型导致区间过滤漏行
+      // _id 索引按 BSON 类型严格全序排列：首尾各采样 20 条即可 O(log N) 检测跨类型混用，避免全集合扫描
       const coll = db.collection(name);
       const kinds = new Set<string>();
       const classify = (v: unknown): string | null => {
@@ -210,9 +232,11 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
         if (v !== null && v !== undefined) return 'other';
         return null;
       };
-      // 仅投影 _id，逐游标扫全集合；发现两类即提前收口
-      const cursor = coll.find({}, { projection: { _id: 1 } });
-      for await (const doc of cursor as AsyncIterable<Record<string, unknown>>) {
+      const [head, tail] = await Promise.all([
+        coll.find({}, { projection: { _id: 1 } }).sort({ _id: 1 }).limit(20).toArray(),
+        coll.find({}, { projection: { _id: 1 } }).sort({ _id: -1 }).limit(20).toArray(),
+      ]);
+      for (const doc of [...(head as Record<string, unknown>[]), ...(tail as Record<string, unknown>[])]) {
         const k = classify(doc._id);
         if (k) kinds.add(k);
         if (kinds.size > 1) break;

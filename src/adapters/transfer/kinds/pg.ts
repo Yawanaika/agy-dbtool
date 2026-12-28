@@ -9,7 +9,7 @@ import type { ResolvedConnection } from '../../types.js';
 import type { PgLikeDriver, PgLikePool } from '../../sql-shared/pg-like.js';
 import { pgCfgWithDatabase, pgLikePoolCfg } from '../../sql-shared/pg-like.js';
 import { assertIdent, quoteIdent } from '../../sql-shared/common.js';
-import { safeDefaultExpr } from '../model.js';
+import { safeDefaultExpr, safeFkAction } from '../model.js';
 import type { ForeignKeyEdge } from '../deps.js';
 import type {
   MidType,
@@ -90,11 +90,13 @@ export function pgQuoteLit(s: string): string {
   return `'${s.replaceAll("'", "''")}'`;
 }
 
-/** 外键参照动作 -> SQL 后缀（NO ACTION 省略，与缺省一致） */
+/** 外键参照动作 -> SQL 后缀（严格白名单校验；NO ACTION 省略，与缺省一致） */
 function fkConstraintActions(fk: TransferForeignKey): string {
   let sql = '';
-  if (fk.onDelete != null && fk.onDelete !== 'NO ACTION') sql += ` ON DELETE ${fk.onDelete}`;
-  if (fk.onUpdate != null && fk.onUpdate !== 'NO ACTION') sql += ` ON UPDATE ${fk.onUpdate}`;
+  const onDelete = safeFkAction(fk.onDelete);
+  const onUpdate = safeFkAction(fk.onUpdate);
+  if (onDelete != null) sql += ` ON DELETE ${onDelete}`;
+  if (onUpdate != null) sql += ` ON UPDATE ${onUpdate}`;
   return sql;
 }
 
@@ -397,6 +399,7 @@ export function createPgTransferWriter(
           await client.query(`DELETE FROM ${quoteIdent(schema)}.${quoteIdent(name)}`);
         }
       } finally {
+        await client.query('RESET lock_timeout').catch(() => {});
         client.release();
       }
     },
@@ -448,14 +451,30 @@ export function createPgTransferWriter(
       }
     },
 
-    // 结构随迁：数据装载完成后建索引（先装数据后建索引为官方批量装载实践）
+    // 结构随迁：数据装载完成后建索引（PG 索引名模式内全局唯一；遇跨表同名冲突 42P07 时自动加表名前缀隔离）
     createIndex: async (table, index) => {
+      const tbl = assertIdent(table, '表名');
       const idxName = assertIdent(index.name, '索引名');
       const cols = index.columns.map((c) => quoteIdent(assertIdent(c, '索引列')));
       const unique = index.unique ? 'UNIQUE ' : '';
-      await pool.query(
-        `CREATE ${unique}INDEX ${quoteIdent(idxName)} ON ${quoteIdent(schema)}.${quoteIdent(assertIdent(table, '表名'))} (${cols.join(', ')})`,
-      );
+      const createWith = (name: string) =>
+        pool.query(
+          `CREATE ${unique}INDEX ${quoteIdent(name)} ON ${quoteIdent(schema)}.${quoteIdent(tbl)} (${cols.join(', ')})`,
+        );
+      try {
+        await createWith(idxName);
+      } catch (e) {
+        const pgCode = (e as { code?: unknown } | null)?.code;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (pgCode === '42P07' || /already exists/i.test(msg)) {
+          const prefixed = `${tbl}_${idxName}`.slice(0, 63);
+          if (prefixed !== idxName) {
+            await createWith(prefixed);
+            return;
+          }
+        }
+        throw e;
+      }
     },
 
     // 结构随迁：全部表数据装载完成后加外键约束（数据齐备后校验才能通过）
@@ -502,17 +521,20 @@ export function createPgTransferWriter(
          JOIN pg_catalog.pg_attribute ka ON ka.attrelid = x.conrelid AND ka.attnum = ko.attnum
          JOIN pg_catalog.pg_attribute ra ON ra.attrelid = x.confrelid AND ra.attnum = ro.attnum
          WHERE x.contype = 'f' AND n.nspname = $1 AND rn.nspname = $1
-         ORDER BY x.conname, ko.ord`,
+         ORDER BY c.relname, x.conname, ko.ord`,
         [schema],
       );
       const byKey = new Map<string, ForeignKeyEdge & { columns: string[]; referencedColumns: string[] }>();
       for (const r of res.rows as Record<string, unknown>[]) {
-        const key = String(r.conname);
+        const tableName = String(r.table_name);
+        const conName = String(r.conname);
+        // PG 约束名仅表内唯一，必须按 table + conname 复合键分组防止跨表同名合并
+        const key = `${tableName}\0${conName}`;
         let edge = byKey.get(key);
         if (edge === undefined) {
           edge = {
-            name: key,
-            table: String(r.table_name),
+            name: conName,
+            table: tableName,
             referencedTable: String(r.referenced_table),
             columns: [],
             referencedColumns: [],

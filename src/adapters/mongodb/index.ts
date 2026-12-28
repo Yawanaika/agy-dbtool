@@ -57,13 +57,13 @@ function trunc(s: string, max = CELL_TRUNC): string {
   return s.length > max ? `${s.slice(0, max)}…[截断,共${s.length}字符]` : s;
 }
 
-/** NormalizedCell 规范化：ObjectId/Decimal128/Long/Timestamp → toString()；Binary → hex 截断；Date → ISO；嵌套对象/数组 → JSON 截断 1000。 */
+/** NormalizedCell 规范化：保留 boolean；ObjectId/Decimal128/Long/Timestamp → toString()；Binary → 按有效 position 切片 hex；Date → ISO（非法 Date 安全降级）；嵌套对象/数组 → JSON 截断 1000。 */
 export function normalizeMongoCell(v: unknown): NormalizedCell {
   if (v === null || v === undefined) return null;
   if (typeof v === 'number') return Number.isFinite(v) ? v : String(v);
   if (typeof v === 'string') return trunc(v);
-  if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (v instanceof Date) return v.toISOString();
+  if (typeof v === 'boolean') return v;
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? String(v) : v.toISOString();
   if (
     v instanceof mongodb.ObjectId ||
     v instanceof mongodb.Decimal128 ||
@@ -73,7 +73,8 @@ export function normalizeMongoCell(v: unknown): NormalizedCell {
     return trunc(v.toString());
   }
   if (v instanceof mongodb.Binary) {
-    return trunc(Buffer.from(v.buffer ?? []).toString('hex') || String(v));
+    const rawBuf = v.buffer ? Buffer.from(v.buffer.subarray(0, v.position)) : Buffer.alloc(0);
+    return trunc(rawBuf.toString('hex'));
   }
   if (typeof v === 'object') {
     try {
@@ -254,6 +255,30 @@ export interface MongoAdapterOptions {
   client?: unknown;
 }
 
+function mongoClientOptions(conn: ResolvedConnection): mongodb.MongoClientOptions {
+  const f = conn.fields;
+  const explicitReject =
+    typeof f?.sslRejectUnauthorized === 'boolean'
+      ? f.sslRejectUnauthorized
+      : typeof f?.rejectUnauthorized === 'boolean'
+        ? f.rejectUnauthorized
+        : undefined;
+  const opts: mongodb.MongoClientOptions = {
+    maxPoolSize: 10,
+    readPreference: 'primary',
+    w: 'majority',
+    serverSelectionTimeoutMS: 10000,
+    connectTimeoutMS: 10000,
+  };
+  if (conn.ssl === true) {
+    opts.tls = true;
+  }
+  if (explicitReject === false) {
+    opts.tlsAllowInvalidCertificates = true;
+  }
+  return opts;
+}
+
 export async function createMongoAdapter(
   conn: ResolvedConnection,
   opts?: MongoAdapterOptions,
@@ -264,14 +289,7 @@ export async function createMongoAdapter(
     client = opts.client as MongoClient;
   } else {
     const uri = conn.url ?? buildUri(conn.fields, conn.ssl);
-    client = new mongodb.MongoClient(uri, {
-      maxPoolSize: 10,
-      readPreference: 'primary',
-      w: 'majority',
-      family: 4,
-      serverSelectionTimeoutMS: 10000,
-      connectTimeoutMS: 10000,
-    });
+    client = new mongodb.MongoClient(uri, mongoClientOptions(conn));
     try {
       await client.connect();
     } catch (e) {
@@ -302,8 +320,14 @@ export async function createMongoAdapter(
     search?: string,
   ): Promise<Record<string, unknown> | null> {
     if (search == null || search === '') return {};
-    const sample = await dbOf(database).collection(name).findOne({});
-    const keys = sample ? Object.keys(sample) : [];
+    const samples = await dbOf(database).collection(name).find({}).limit(15).toArray();
+    const keySet = new Set<string>();
+    for (const doc of samples) {
+      if (doc && typeof doc === 'object') {
+        for (const k of Object.keys(doc)) keySet.add(k);
+      }
+    }
+    const keys = [...keySet];
     if (keys.length === 0) return null;
     return { $or: keys.map((k) => ({ [k]: { $regex: escapeMongoRegex(search), $options: 'i' } })) };
   }
@@ -357,24 +381,33 @@ export async function createMongoAdapter(
         }
         const targetDb = dbOf(database);
         const rowCap = Math.max(1, Math.min(queryOpts?.maxRows ?? ROWS_MAX, ROWS_MAX));
+        const maxTimeMS =
+          typeof queryOpts?.timeoutMs === 'number' && Number.isFinite(queryOpts.timeoutMs) && queryOpts.timeoutMs > 0
+            ? Math.floor(queryOpts.timeoutMs)
+            : undefined;
+        const timeOpt = maxTimeMS !== undefined ? { maxTimeMS } : undefined;
 
         switch (op) {
           case 'find': {
             const name = collOf(cmd, 'find');
             const filter = isPlainObject(cmd.filter) ? (reviveEjson(cmd.filter) as Record<string, unknown>) : {};
             const sort = isPlainObject(cmd.sort) ? cmd.sort : { _id: 1 };
-            const limitRaw = typeof cmd.limit === 'number' && cmd.limit > 0 ? Math.floor(cmd.limit) : 20;
-            const limit = Math.min(limitRaw, FIND_MAX_LIMIT);
+            const effectiveCap = queryOpts?.maxRows !== undefined ? rowCap : FIND_MAX_LIMIT;
+            const limitRaw = typeof cmd.limit === 'number' && cmd.limit > 0 ? Math.floor(cmd.limit) : Math.min(20, effectiveCap);
+            const limit = Math.min(limitRaw, effectiveCap);
             const skip = typeof cmd.skip === 'number' && cmd.skip > 0 ? Math.floor(cmd.skip) : undefined;
             const projection = isPlainObject(cmd.projection) ? cmd.projection : undefined;
             const cursor = targetDb.collection(name).find(filter, {
               sort: sort as Record<string, 1 | -1>,
-              limit,
+              limit: limit + 1,
               ...(skip !== undefined ? { skip } : {}),
               ...(projection ? { projection: projection as Record<string, 0 | 1> } : {}),
+              ...(timeOpt ?? {}),
             });
-            const docs = await cursor.toArray();
-            return docsToResult(docs, false);
+            const fetched = await cursor.toArray();
+            const truncated = fetched.length > limit;
+            const docs = truncated ? fetched.slice(0, limit) : fetched;
+            return docsToResult(docs, truncated);
           }
           case 'aggregate': {
             let stages: unknown[];
@@ -388,24 +421,26 @@ export async function createMongoAdapter(
             const name = typeof cmd.aggregate === 'string' ? cmd.aggregate : undefined;
             if (name === undefined) throw new Error('MongoDB aggregate 需要集合名：{"aggregate":"coll","pipeline":[...]}');
             const revivedStages = reviveEjson(stages) as object[];
-            const docs = await targetDb.collection(name).aggregate(revivedStages).limit(rowCap).toArray();
-            return docsToResult(docs, docs.length >= rowCap);
+            const fetched = await targetDb.collection(name).aggregate(revivedStages, timeOpt).limit(rowCap + 1).toArray();
+            const truncated = fetched.length > rowCap;
+            const docs = truncated ? fetched.slice(0, rowCap) : fetched;
+            return docsToResult(docs, truncated);
           }
           case 'count': {
             const name = collOf(cmd, 'count');
             const filter = isPlainObject(cmd.query) ? (reviveEjson(cmd.query) as Record<string, unknown>) : {};
-            const n = await targetDb.collection(name).countDocuments(filter);
+            const n = await targetDb.collection(name).countDocuments(filter, timeOpt);
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'countDocuments': {
             const name = collOf(cmd, 'countDocuments');
             const filter = isPlainObject(cmd.filter) ? (reviveEjson(cmd.filter) as Record<string, unknown>) : {};
-            const n = await targetDb.collection(name).countDocuments(filter);
+            const n = await targetDb.collection(name).countDocuments(filter, timeOpt);
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'estimatedDocumentCount': {
             const name = collOf(cmd, 'estimatedDocumentCount');
-            const n = await targetDb.collection(name).estimatedDocumentCount();
+            const n = await targetDb.collection(name).estimatedDocumentCount(timeOpt);
             return { columns: ['count'], rows: [[n]], rowCount: 1 };
           }
           case 'distinct': {
@@ -414,7 +449,7 @@ export async function createMongoAdapter(
               throw new Error('MongoDB distinct 需要 key 字段名：{"distinct":"coll","key":"field","query":{}}');
             }
             const filter = isPlainObject(cmd.query) ? (reviveEjson(cmd.query) as Record<string, unknown>) : {};
-            const vals = (await targetDb.collection(name).distinct(cmd.key, filter)) as unknown[];
+            const vals = (await targetDb.collection(name).distinct(cmd.key, filter, timeOpt ?? {})) as unknown[];
             const sliced = vals.slice(0, rowCap);
             const rows = sliced.map((v) => [normalizeMongoCell(v)] as NormalizedCell[]);
             return { columns: [cmd.key], rows, rowCount: rows.length, truncated: vals.length > rowCap || undefined };
@@ -425,12 +460,12 @@ export async function createMongoAdapter(
             return { columns: ['name', 'type'], rows, rowCount: rows.length };
           }
           case 'dbStats': {
-            const stats = await targetDb.command({ dbStats: 1 });
+            const stats = await targetDb.command({ dbStats: 1, ...(timeOpt ?? {}) });
             return objectToResult(stats as Record<string, unknown>);
           }
           case 'collStats': {
             const name = collOf(cmd, 'collStats');
-            const stats = await targetDb.command({ collStats: name });
+            const stats = await targetDb.command({ collStats: name, ...(timeOpt ?? {}) });
             return objectToResult(stats as Record<string, unknown>);
           }
           case 'indexes': {
@@ -439,7 +474,7 @@ export async function createMongoAdapter(
             const rows = idxs.map((ix) => [
               String(ix.name ?? ''),
               normalizeMongoCell(ix.key),
-              ix.unique === true ? 'true' : 'false',
+              ix.unique === true,
             ]);
             return { columns: ['name', 'key', 'unique'], rows, rowCount: rows.length };
           }
@@ -574,6 +609,14 @@ export async function createMongoAdapter(
         const infos = await client.db('admin').admin().listDatabases();
         return infos.databases.map((d) => d.name);
       } catch (e) {
+        // 非 admin 权限账号（如 Atlas / 单库账号）无权调用 listDatabases，回退返回当前默认库
+        if (
+          (e instanceof mongodb.MongoServerError &&
+            (e.code === 13 || e.codeName === 'Unauthorized' || /not authorized/i.test(e.message))) ||
+          (e instanceof Error && /not authorized|unauthorized/i.test(e.message))
+        ) {
+          return [dbName];
+        }
         throw wrap(e);
       }
     },
@@ -757,7 +800,7 @@ export function buildUri(fields: Record<string, unknown> | undefined, ssl?: bool
   // tls 用查询参数表达：mongodb+srv 是 DNS seedlist 形态（禁止显式端口），与 TLS 无关，不可混用
   const params: string[] = [];
   if (typeof fields?.authDatabase === 'string' && fields.authDatabase !== '') {
-    params.push(`authSource=${fields.authDatabase}`);
+    params.push(`authSource=${encodeURIComponent(fields.authDatabase)}`);
   }
   if (ssl || fields?.ssl === true || fields?.tls === true) params.push('tls=true');
   const qs = params.length > 0 ? `?${params.join('&')}` : '';
@@ -792,14 +835,7 @@ export interface MongoRaw {
 
 export async function openMongoRaw(conn: ResolvedConnection): Promise<MongoRaw> {
   const uri = conn.url ?? buildUri(conn.fields, conn.ssl);
-  const client = new mongodb.MongoClient(uri, {
-    maxPoolSize: 10,
-    readPreference: 'primary',
-    w: 'majority',
-    family: 4,
-    serverSelectionTimeoutMS: 10000,
-    connectTimeoutMS: 10000,
-  });
+  const client = new mongodb.MongoClient(uri, mongoClientOptions(conn));
   try {
     await client.connect();
   } catch (e) {

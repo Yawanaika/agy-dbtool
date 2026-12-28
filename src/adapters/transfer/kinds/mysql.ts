@@ -10,7 +10,7 @@ import type { MysqlRaw } from '../../mysql/index.js';
 import type { ResolvedConnection } from '../../types.js';
 import { assertIdent, quoteIdent } from '../../sql-shared/common.js';
 import { openMysqlRaw } from '../../mysql/index.js';
-import { safeDefaultExpr } from '../model.js';
+import { safeDefaultExpr, safeFkAction } from '../model.js';
 import type { ForeignKeyEdge } from '../deps.js';
 import type {
   MidType,
@@ -48,8 +48,8 @@ export function mysqlTypeToMid(columnType: string): MidType {
   if (base === 'time') return 'time';
   if (base === 'datetime') return 'datetime';
   if (base === 'timestamp') return 'timestamptz';
-  if (base === 'bit') return 'bytes';
-  if (base === 'char' || base === 'varchar' || base === 'binary' || base === 'varbinary' || base === 'enum' || base === 'set') return 'string';
+  if (base === 'bit' || base === 'binary' || base === 'varbinary') return 'bytes';
+  if (base === 'char' || base === 'varchar' || base === 'enum' || base === 'set') return 'string';
   if (base.endsWith('text')) return 'text';
   if (base.endsWith('blob')) return 'bytes';
   return 'string';
@@ -65,14 +65,31 @@ export function midToMysqlType(c: TransferColumn): string {
     case 'double': return 'DOUBLE';
     case 'boolean': return 'TINYINT(1)';
     case 'string': return `VARCHAR(${Math.min(Math.max(c.length ?? 255, 1), 16383)})`;
-    case 'text': return 'TEXT';
-    case 'bytes': return 'BLOB';
+    case 'text': return 'LONGTEXT';
+    case 'bytes': return 'LONGBLOB';
     case 'json': return 'JSON';
     case 'date': return 'DATE';
     case 'time': return 'TIME';
     case 'datetime': return 'DATETIME';
     case 'timestamptz': return 'TIMESTAMP';
   }
+}
+
+/** MySQL 字符串字面量转义（同时转义反斜杠与单引号，防 COMMENT 注入） */
+export function mysqlQuoteLit(s: string): string {
+  return `'${s.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`;
+}
+
+/** MySQL 读端单元格保真：JSON/对象序列化、Date 转 ISO、bigNumberStrings 下的 bigint 列还原为 BigInt */
+export function mysqlMaterializeCell(v: unknown, col?: TransferColumn): TransferCell {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? String(v) : v.toISOString();
+  if (typeof v === 'object') return JSON.stringify(v);
+  if (typeof v === 'string' && col?.midType === 'bigint' && /^-?\d+$/.test(v)) {
+    return BigInt(v);
+  }
+  return v as TransferCell;
 }
 
 /** 中间格式日期值 -> MySQL 可解析形态：读端（pg/mongo）materialize 产出
@@ -280,7 +297,7 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
         params = [limit, cursor.offset];
       }
       const rows = await queryRows(sql, params);
-      return rows.map((r) => t.columns.map((c) => (r[c.name] ?? null) as TransferCell));
+      return rows.map((r) => t.columns.map((c) => mysqlMaterializeCell(r[c.name], c)));
     },
 
     keyAt: async (table, column, offset) => {
@@ -288,7 +305,9 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
       const tbl = `${quoteIdent(db, '`')}.${quoteIdent(assertIdent(table, '表名'), '`')}`;
       const key = quoteIdent(assertIdent(column, '分片键'), '`');
       const rows = await queryRows(`SELECT ${key} AS k FROM ${tbl} ORDER BY ${key} LIMIT 1 OFFSET ?`, [offset]);
-      return (rows[0]?.k ?? null) as TransferCell | null;
+      const t = describeCache.get(table);
+      const col = t?.columns.find((c) => c.name === column);
+      return mysqlMaterializeCell(rows[0]?.k ?? null, col);
     },
 
     close: async () => {
@@ -372,6 +391,7 @@ export function createMysqlTransferWriter(raw: MysqlRaw, writeMode: WriteMode = 
           await conn.query(`DELETE FROM ${db}${quoteIdent(name, '`')}`);
         }
       } finally {
+        await conn.query('SET SESSION lock_wait_timeout = DEFAULT').catch(() => {});
         conn.release();
       }
     },
@@ -391,13 +411,13 @@ export function createMysqlTransferWriter(raw: MysqlRaw, writeMode: WriteMode = 
           if (expr != null) d += ` DEFAULT ${expr}`;
         }
         if (isAutoInt) d += ' AUTO_INCREMENT';
-        if (c.comment != null && c.comment !== '') d += ` COMMENT '${c.comment.replaceAll("'", "''")}'`;
+        if (c.comment != null && c.comment !== '') d += ` COMMENT ${mysqlQuoteLit(c.comment)}`;
         return d;
       });
       const pkCols = table.columns.filter((c) => c.primaryKey).map((c) => quoteIdent(c.name, '`'));
       const pk = pkCols.length > 0 ? `, PRIMARY KEY (${pkCols.join(', ')})` : '';
       const tail = table.comment != null && table.comment !== ''
-        ? ` COMMENT='${table.comment.replaceAll("'", "''")}'`
+        ? ` COMMENT=${mysqlQuoteLit(table.comment)}`
         : '';
       const head = `CREATE TABLE ${db}${quoteIdent(table.name, '`')}`;
       await pool.query(`${head} (${defs.join(', ')}${pk})${tail}`);
@@ -422,8 +442,10 @@ export function createMysqlTransferWriter(raw: MysqlRaw, writeMode: WriteMode = 
         ? `${quoteIdent(assertIdent(raw.database, '库名'), '`')}.`
         : '';
       let actions = '';
-      if (fk.onDelete != null && fk.onDelete !== 'NO ACTION') actions += ` ON DELETE ${fk.onDelete}`;
-      if (fk.onUpdate != null && fk.onUpdate !== 'NO ACTION') actions += ` ON UPDATE ${fk.onUpdate}`;
+      const onDelete = safeFkAction(fk.onDelete);
+      const onUpdate = safeFkAction(fk.onUpdate);
+      if (onDelete != null) actions += ` ON DELETE ${onDelete}`;
+      if (onUpdate != null) actions += ` ON UPDATE ${onUpdate}`;
       await raw.pool.query(
         `ALTER TABLE ${db}${quoteIdent(assertIdent(table, '表名'), '`')} ADD CONSTRAINT ${quoteIdent(assertIdent(fk.name, '约束名'), '`')} `
         + `FOREIGN KEY (${fk.columns.map((c) => quoteIdent(assertIdent(c, '外键列'), '`')).join(', ')}) `

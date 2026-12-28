@@ -52,19 +52,33 @@ interface ConnectionsFile {
   connections: ConnRecord[];
 }
 
-const AUTHORITY_RE = /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)/i;
+const AUTHORITY_RE = /^((?:jdbc:)?[a-z][a-z0-9+.-]*:\/\/)([^/?#]*)/i;
+const SENSITIVE_QS_RE = /([?&](?:password|passwd|pwd|pass|secret|token|access_token|api_key)=)([^&#]*)/gi;
+
+function redactQueryPasswords(url: string): string {
+  const hashIdx = url.indexOf('#');
+  const head = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const tail = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  if (!head.includes('?')) return url;
+  return head.replace(SENSITIVE_QS_RE, '$1***') + tail;
+}
 
 export function redactUrl(url: string): string {
   const m = url.match(AUTHORITY_RE);
-  if (!m) return url;
-  const authority = m[2] ?? '';
-  const at = authority.lastIndexOf('@');
-  if (at < 0) return url;
-  const userinfo = authority.slice(0, at);
-  const colon = userinfo.lastIndexOf(':');
-  if (colon < 0) return url;
-  const redacted = m[1] + userinfo.slice(0, colon + 1) + '***@' + authority.slice(at + 1);
-  return redacted + url.slice(m[0].length);
+  let out = url;
+  if (m) {
+    const authority = m[2] ?? '';
+    const at = authority.lastIndexOf('@');
+    if (at >= 0) {
+      const userinfo = authority.slice(0, at);
+      // 使用首个 ':' 分界，避免密码中含未编码 ':' 时前半段明文泄露
+      const colon = userinfo.indexOf(':');
+      if (colon >= 0) {
+        out = m[1] + userinfo.slice(0, colon + 1) + '***@' + authority.slice(at + 1) + url.slice(m[0].length);
+      }
+    }
+  }
+  return redactQueryPasswords(out);
 }
 
 function injectUserInfo(
@@ -80,7 +94,7 @@ function injectUserInfo(
   if (user === undefined && pass === undefined) return base;
   const at = authority.lastIndexOf('@');
   const oldUserinfo = at >= 0 ? authority.slice(0, at) : '';
-  const colon = oldUserinfo.lastIndexOf(':');
+  const colon = oldUserinfo.indexOf(':');
   const oldUser = colon >= 0 ? oldUserinfo.slice(0, colon) : oldUserinfo;
   const oldPass = colon >= 0 ? oldUserinfo.slice(colon + 1) : undefined;
   let userinfo: string;
@@ -108,14 +122,34 @@ export function mergeUrlCredentials(opts: {
     if (secretsUrl === undefined) {
       throw new Error('URL 中含脱敏占位（***）且无已存真实 URL 可回退，请重新输入完整 URL');
     }
+    let merged = false;
     try {
       const sec = new URL(secretsUrl);
       const edit = new URL(url);
-      if (sec.host === '' || edit.host === '') throw new Error('non-authority');
-      edit.username = sec.username;
-      edit.password = sec.password;
-      url = edit.toString();
+      if (sec.host !== '' && edit.host !== '') {
+        edit.username = sec.username;
+        edit.password = sec.password;
+        url = edit.toString();
+        merged = true;
+      }
     } catch {
+      // fall through to AUTHORITY_RE fallback for jdbc: / multi-host URLs
+    }
+    if (!merged) {
+      const secMatch = secretsUrl.match(AUTHORITY_RE);
+      const editMatch = url.match(AUTHORITY_RE);
+      const secAuth = secMatch?.[2] ?? '';
+      const editAuth = editMatch?.[2] ?? '';
+      const secAt = secAuth.lastIndexOf('@');
+      const editAt = editAuth.lastIndexOf('@');
+      if (secMatch && editMatch && secAt >= 0 && editAt >= 0) {
+        const secUserinfo = secAuth.slice(0, secAt);
+        const editHostPart = editAuth.slice(editAt + 1);
+        url = `${editMatch[1]}${secUserinfo}@${editHostPart}${url.slice(editMatch[0].length)}`;
+        merged = true;
+      }
+    }
+    if (!merged) {
       throw new Error('连接 URL 含脱敏占位（***）且无法与已存凭据合并，请重新输入完整 URL');
     }
   }
@@ -163,7 +197,7 @@ function toMeta(rec: ConnRecord, hasPassword = false): ConnectionMeta {
   }
   if (hasPassword) meta.hasPassword = true;
   if (rec.fields) {
-    const { host, port, user, database } = rec.fields;
+    const { host, port, user, database, authDatabase, sslRejectUnauthorized } = rec.fields;
     if (typeof host === 'string') meta.host = host;
     if (typeof port === 'number' || (typeof port === 'string' && /^\d+$/.test(port))) {
       const n = Number(port);
@@ -171,6 +205,8 @@ function toMeta(rec: ConnRecord, hasPassword = false): ConnectionMeta {
     }
     if (typeof user === 'string') meta.user = user;
     if (typeof database === 'string') meta.database = database;
+    if (typeof authDatabase === 'string' && authDatabase !== '') meta.authDatabase = authDatabase;
+    if (typeof sslRejectUnauthorized === 'boolean') meta.sslRejectUnauthorized = sslRejectUnauthorized;
   }
   return meta;
 }
@@ -264,8 +300,17 @@ export class ConnectionStore {
     });
     if (finalUrl !== undefined) {
       rec.urlSafe = redactUrl(finalUrl);
-      this.secrets.set(id, { url: finalUrl });
-      delete rec.fields;
+      // 切换为 URL 模式时清除遗留的 fields password，避免 testTarget / hasPassword 混用旧密码
+      this.secrets.set(id, { url: finalUrl, password: undefined });
+      const tlsOpt =
+        typeof patch.fields?.sslRejectUnauthorized === 'boolean'
+          ? patch.fields.sslRejectUnauthorized
+          : undefined;
+      if (tlsOpt !== undefined) {
+        rec.fields = { sslRejectUnauthorized: tlsOpt };
+      } else {
+        delete rec.fields;
+      }
     }
     if (patch.clearUrl && rec.urlSafe !== undefined) {
       delete rec.urlSafe;
@@ -352,16 +397,18 @@ export class ConnectionStore {
           fields: sec?.password !== undefined ? { ...(rec.fields ?? {}), password: sec.password } : rec.fields,
           ssl: rec.ssl,
         });
-        this.secrets.delete(rec.id);
-        try {
-          if (sec !== undefined) this.secrets.set(rec.id, sec);
-        } catch (secErr) {
+        if (sec !== undefined) {
           try {
-            this.remove(rec.id);
-          } catch {
-            // best effort rollback
+            // 仅在 bundle 携带 secrets 时合并扩展密钥字段，不先 delete 以免抹除从 rec.fields 拆出的密码
+            this.secrets.set(rec.id, sec);
+          } catch (secErr) {
+            try {
+              this.remove(rec.id);
+            } catch {
+              // best effort rollback
+            }
+            throw secErr;
           }
-          throw secErr;
         }
         result.imported += 1;
       } catch (err) {

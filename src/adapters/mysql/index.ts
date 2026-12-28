@@ -64,11 +64,16 @@ function resolveMysqlSsl(conn: ResolvedConnection, urlSsl?: string | null): mysq
         : undefined;
   const mode = (urlSsl ?? '').toLowerCase();
   if (mode === 'false' || mode === 'disable') return undefined;
-  if (mode === 'verify-full' || mode === 'verify-ca' || mode === 'verify_identity') {
-    return { rejectUnauthorized: explicitReject ?? true };
-  }
-  if (conn.ssl || mode === 'true' || mode === 'require' || mode === 'preferred') {
-    return { rejectUnauthorized: explicitReject ?? false };
+  if (
+    conn.ssl ||
+    mode === 'true' ||
+    mode === 'require' ||
+    mode === 'preferred' ||
+    mode === 'verify-full' ||
+    mode === 'verify-ca' ||
+    mode === 'verify_identity'
+  ) {
+    return { rejectUnauthorized: explicitReject !== false };
   }
   return undefined;
 }
@@ -88,6 +93,8 @@ function connOptions(conn: ResolvedConnection): mysql.PoolOptions {
     keepAliveInitialDelay: 0,
     multipleStatements: false,
     dateStrings: true,
+    supportBigNumbers: true,
+    bigNumberStrings: true,
     connectTimeout: 10000,
     charset: 'utf8mb4_general_ci',
   };
@@ -194,6 +201,16 @@ export async function createMysqlAdapter(
   let txConn: PoolConnection | null = null;
   // PoolConnection 与 Pool 的联合会让 mysql2 的 query/execute 重载解析失败，收窄为 Pool 视图
   const runner = (): Pool => (txConn ?? pool) as unknown as Pool;
+  const targetFor = (database?: string): Pool => {
+    assertOpen();
+    if (database == null) return runner();
+    const db = assertIdent(database, '库名');
+    if (txConn) {
+      if (db === mainDb) return txConn as unknown as Pool;
+      throw new Error('事务进行中不支持跨库路由，请先提交或回滚事务');
+    }
+    return poolFor(db);
+  };
 
   function toQueryResult(rows: RowDataPacket[], fields: FieldPacket[], maxRows?: number): QueryResult {
     const columns = fields.map((f) => String(f.name));
@@ -227,6 +244,8 @@ export async function createMysqlAdapter(
   const tx: TxHandle = {
     begin: () =>
       humanize('mysql 事务开启', async () => {
+        assertOpen();
+        if (readOnly) throw new Error('只读(ro)模式下不支持开启可写事务');
         if (txConn) throw new Error('事务已开启，请勿重复 begin');
         txConn = await pool.getConnection();
         try {
@@ -286,7 +305,8 @@ export async function createMysqlAdapter(
 
     query: (sql, params, database, queryOpts?: QueryExecOptions) =>
       humanize('mysql 查询失败', async () => {
-        const head = sqlHead(sql);
+        assertOpen();
+        const head = sqlHead(sql, 'mysql');
         if (readOnly && !MYSQL_RO_READ_HEADS.has(head)) {
           throw new Error(
             'DRIVER_ERROR: 只读(ro)模式下 query 仅允许读语句（select/with/show/desc/describe/explain/help/table），写操作请使用可写连接',
@@ -294,7 +314,7 @@ export async function createMysqlAdapter(
         }
         // 跨库请求路由到该库自己的池（白名单校验在前，拒绝发生在建池之前；
         // 缺省判断用 != null：空串等非法值必须进 assertIdent 被拒，不能落回主池）
-        const target = database != null ? poolFor(assertIdent(database, '库名')) : runner();
+        const target = targetFor(database);
         const timeout = queryOpts?.timeoutMs ?? DEFAULT_SQL_QUERY_TIMEOUT_MS;
         const [rows, fields] = await target.query({ sql, timeout }, params ?? []);
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
@@ -304,7 +324,11 @@ export async function createMysqlAdapter(
 
     execute: (statement, params, database) =>
       humanize('mysql 执行失败', async (): Promise<ExecResult> => {
-        const target = database != null ? poolFor(assertIdent(database, '库名')) : runner();
+        assertOpen();
+        if (readOnly) {
+          throw new Error('只读(ro)模式下拒绝写操作(execute)');
+        }
+        const target = targetFor(database);
         // 无参数时走文本协议 query()，避免 CREATE/ALTER/DROP 等 DDL 触发 ER_UNSUPPORTED_PS
         const hasParams = Array.isArray(params) && params.length > 0;
         const [result] = hasParams

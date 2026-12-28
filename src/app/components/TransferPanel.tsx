@@ -65,10 +65,14 @@ export const TransferPanel: React.FC<Props> = ({
   const [logs, setLogs] = useState<TransferLogEntry[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<TransferConfig>('app_transfer', { op: 'config_get', projectPath });
-      if (res.ok && res.data) setCfg(res.data);
+      if (!cancelled && res.ok && res.data) setCfg(res.data);
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [projectPath]);
 
   const updateCfg = (patch: Partial<TransferConfig>) => {
@@ -85,13 +89,17 @@ export const TransferPanel: React.FC<Props> = ({
       setSourceTables([]);
       return;
     }
+    let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<string[]>('app_browse', { op: 'databases', projectPath, connId: cfg.sourceConnId });
-      if (res.ok && res.data) {
+      if (!cancelled && res.ok && res.data) {
         setSourceDbs(res.data);
         setSourceDb((prev) => (res.data!.includes(prev) ? prev : res.data![0] ?? ''));
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [cfg.sourceConnId, projectPath]);
 
   useEffect(() => {
@@ -99,13 +107,17 @@ export const TransferPanel: React.FC<Props> = ({
       setTargetDbs([]);
       return;
     }
+    let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<string[]>('app_browse', { op: 'databases', projectPath, connId: cfg.targetConnId });
-      if (res.ok && res.data) {
+      if (!cancelled && res.ok && res.data) {
         setTargetDbs(res.data);
         setTargetDb((prev) => (res.data!.includes(prev) ? prev : res.data![0] ?? ''));
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [cfg.targetConnId, projectPath]);
 
   useEffect(() => {
@@ -114,6 +126,7 @@ export const TransferPanel: React.FC<Props> = ({
       setSourceSchema('');
       return;
     }
+    let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<string[]>('app_browse', {
         op: 'schemas',
@@ -121,6 +134,7 @@ export const TransferPanel: React.FC<Props> = ({
         connId: cfg.sourceConnId,
         database: sourceDb,
       });
+      if (cancelled) return;
       if (res.ok && res.data && res.data.length > 0) {
         setSourceSchemas(res.data);
         setSourceSchema((prev) =>
@@ -131,6 +145,9 @@ export const TransferPanel: React.FC<Props> = ({
         setSourceSchema('');
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [cfg.sourceConnId, srcConnObj?.kind, sourceDb, projectPath]);
 
   useEffect(() => {
@@ -139,6 +156,7 @@ export const TransferPanel: React.FC<Props> = ({
       setTargetSchema('');
       return;
     }
+    let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<string[]>('app_browse', {
         op: 'schemas',
@@ -146,6 +164,7 @@ export const TransferPanel: React.FC<Props> = ({
         connId: cfg.targetConnId,
         database: targetDb,
       });
+      if (cancelled) return;
       if (res.ok && res.data && res.data.length > 0) {
         setTargetSchemas(res.data);
         setTargetSchema((prev) =>
@@ -156,6 +175,9 @@ export const TransferPanel: React.FC<Props> = ({
         setTargetSchema('');
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [cfg.targetConnId, dstConnObj?.kind, targetDb, projectPath]);
 
   useEffect(() => {
@@ -166,6 +188,7 @@ export const TransferPanel: React.FC<Props> = ({
       return;
     }
     if (srcConnObj?.kind === 'postgresql' && sourceDb && !sourceSchema) return;
+    let cancelled = false;
     void (async () => {
       const loc =
         srcConnObj?.kind === 'postgresql' && sourceDb && sourceSchema
@@ -177,11 +200,15 @@ export const TransferPanel: React.FC<Props> = ({
         connId: cfg.sourceConnId,
         database: loc,
       });
-      if (res.ok && res.data) {
-        setSourceTables(res.data.filter((tb) => tb.type !== 'VIEW'));
+      if (!cancelled && res.ok && res.data) {
+        // 大小写无关过滤视图（兼容 MongoDB 'view' 与 PG 'MATERIALIZED VIEW'）
+        setSourceTables(res.data.filter((tb) => !tb.type || !tb.type.toUpperCase().includes('VIEW')));
         setSelectedTables(new Set());
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [cfg.sourceConnId, srcConnObj?.kind, sourceDb, sourceSchema, projectPath]);
 
   const refreshStatus = async () => {
@@ -528,6 +555,16 @@ export const TransferPanel: React.FC<Props> = ({
                     {tb.error && <span style={{ color: 'var(--text-danger)' }}>{tb.error}</span>}
                   </div>
                 ))}
+                {snapshot.failures && snapshot.failures.length > 0 && (
+                  <div style={{ marginTop: 6, padding: '4px 8px', background: 'var(--bg-danger)', borderRadius: 4, fontSize: 11 }}>
+                    {snapshot.failures.map((f, fi) => (
+                      <div key={fi} style={{ color: 'var(--text-danger)', wordBreak: 'break-word' }}>
+                        <span className="mono">{f.table}{f.shard >= 0 ? `#${f.shard}` : ''}</span>: {f.error}
+                        {f.lastKey !== undefined ? ` (lastKey=${f.lastKey})` : ''}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             ))
           )
@@ -555,6 +592,16 @@ export const TransferPanel: React.FC<Props> = ({
                     <span className="muted">{h.ts.replace('T', ' ').slice(0, 19)}</span>
                     <span className="mono">{h.statement}</span>
                   </div>
+                  {h.failures && h.failures.length > 0 && (
+                    <div style={{ marginTop: 4, padding: '4px 8px', background: 'var(--bg-danger)', borderRadius: 4, fontSize: 11 }}>
+                      {h.failures.map((f, fi) => (
+                        <div key={fi} style={{ color: 'var(--text-danger)', wordBreak: 'break-word' }}>
+                          <span className="mono">{f.table}{f.shard >= 0 ? `#${f.shard}` : ''}</span>: {f.error}
+                          {f.lastKey !== undefined ? ` (lastKey=${f.lastKey})` : ''}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ))
           )

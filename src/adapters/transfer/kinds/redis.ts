@@ -38,7 +38,7 @@ type CmdArg = string | Buffer;
 type Key = string | Buffer;
 
 /** 传输端持原始驱动句柄的最小面（不走 guard / 适配器白名单，transferStart 已有 danger challenge） */
-interface RedisRawClient {
+export interface RedisRawClient {
   connect(): Promise<unknown>;
   quit(): Promise<unknown>;
   dbSize(): Promise<number>;
@@ -192,6 +192,7 @@ function readValueCmds(type: string, key: CmdArg): CmdArg[][] {
 export function createRedisTransferReader(raw: RedisRawClient): TransferReader {
   const iters = new Map<string, AsyncIterator<Key[]>>();
   const pendingKeys = new Map<string, Key[]>();
+  const doneTables = new Set<string>();
 
   /** pipeline 执行一组命令，按序返回结果（失败整体抛出，由调用方决定语义） */
   async function pipeline(cmds: CmdArg[][]): Promise<unknown[]> {
@@ -233,6 +234,7 @@ export function createRedisTransferReader(raw: RedisRawClient): TransferReader {
     readBatch: async (_table: string, _cursor: TransferCursor, limit: number): Promise<TransferRow[]> => {
       const table = _table || REDIS_ENVELOPE_TABLE;
       const n = Math.max(1, Math.floor(Number(limit) || 1));
+      if (doneTables.has(table)) return [];
       if (!iters.has(table)) {
         iters.set(table, raw.scanIterator({ MATCH: '*', COUNT: SCAN_COUNT })[Symbol.asyncIterator]());
       }
@@ -241,13 +243,14 @@ export function createRedisTransferReader(raw: RedisRawClient): TransferReader {
       if (!pendingKeys.has(table)) pendingKeys.set(table, []);
       const pending = pendingKeys.get(table)!;
 
-      /** 从 SCAN 流里凑够 want 个键（跳过内部登记键）；返回不足表示已耗尽 */
+      /** 从 SCAN 流里凑够 want 个键（跳过内部登记键）；仅在迭代器真正 done 时标耗尽 */
       const take = async (want: number): Promise<Key[]> => {
         const out: Key[] = [];
         while (out.length < want) {
           if (pending.length === 0) {
             const next = await iter.next();
             if (next.done) {
+              doneTables.add(table);
               break;
             }
             for (const k of next.value ?? []) pending.push(k);
@@ -260,38 +263,55 @@ export function createRedisTransferReader(raw: RedisRawClient): TransferReader {
         return out;
       };
 
-      // 按批预取：PTTL/TYPE/OBJECT ENCODING/DUMP 互不依赖，整批合成一次 pipeline
-      const batchKeys = await take(n);
-      if (batchKeys.length === 0) return [];
-
-      const probe = await pipeline(batchKeys.flatMap((k) => [
-        ['PTTL', asArg(k)],
-        ['TYPE', asArg(k)],
-        ['OBJECT', 'ENCODING', asArg(k)],
-        ['DUMP', asArg(k)],
-      ]));
-
-      // 第二轮：按第一轮得到的 TYPE 取各自的值（取命令依赖 type，无法并入上一轮）
+      // 循环补采直到凑满 n 条存活键或 SCAN 迭代器真正耗尽，防止过期键导致返回不足 limit 触发 runOffset 提前收尾
       const live: Array<{ k: Key; ttl: number; type: string; encoding: unknown; dump: unknown }> = [];
-      for (let i = 0; i < batchKeys.length; i += 1) {
-        const ttlRaw = Number(probe[i * 4] ?? -2);
-        if (ttlRaw === -2) continue; // 键在 SCAN 与 PTTL 之间消失
-        const typeRaw = probe[i * 4 + 1];
-        const type = Buffer.isBuffer(typeRaw) ? typeRaw.toString('utf8') : String(typeRaw ?? 'none');
-        if (type === 'none') continue;
-        live.push({ k: batchKeys[i]!, ttl: ttlRaw, type, encoding: probe[i * 4 + 2], dump: probe[i * 4 + 3] });
+      while (live.length < n && !doneTables.has(table)) {
+        const batchKeys = await take(n - live.length);
+        if (batchKeys.length === 0) break;
+
+        const probe = await pipeline(batchKeys.flatMap((k) => [
+          ['PTTL', asArg(k)],
+          ['TYPE', asArg(k)],
+          ['OBJECT', 'ENCODING', asArg(k)],
+          ['DUMP', asArg(k)],
+        ]));
+
+        for (let i = 0; i < batchKeys.length; i += 1) {
+          const ttlRaw = Number(probe[i * 4] ?? -2);
+          if (ttlRaw === -2) continue; // 键在 SCAN 与 PTTL 之间消失
+          const typeRaw = probe[i * 4 + 1];
+          const type = Buffer.isBuffer(typeRaw) ? typeRaw.toString('utf8') : String(typeRaw ?? 'none');
+          if (type === 'none') continue;
+          live.push({ k: batchKeys[i]!, ttl: ttlRaw, type, encoding: probe[i * 4 + 2], dump: probe[i * 4 + 3] });
+        }
       }
       if (live.length === 0) return [];
 
-      const valRows = await pipeline(live.flatMap(({ k, type }) => readValueCmds(type, asArg(k))));
-      return live.map(({ k, ttl, type, encoding, dump }, vi) => [
-        asArg(k),
-        type,
-        BigInt(ttl < 0 ? 0 : ttl), // PTTL -1 -> 0（永不过期）
-        encoding === null || encoding === undefined ? null : (Buffer.isBuffer(encoding) ? encoding.toString('utf8') : String(encoding)),
-        payloadOf(type, valRows[vi]),
-        dump === null || dump === undefined ? null : Buffer.from(dump as Uint8Array),
-      ]);
+      // 为支持模块类型（readValueCmds 返回 []），显式维护命令槽位映射，避免 valRows 下标错位
+      const valCmds: CmdArg[][] = [];
+      const valSlots: number[] = [];
+      for (const { k, type } of live) {
+        const cmds = readValueCmds(type, asArg(k));
+        if (cmds.length > 0) {
+          valSlots.push(valCmds.length);
+          valCmds.push(...cmds);
+        } else {
+          valSlots.push(-1);
+        }
+      }
+      const valRows = await pipeline(valCmds);
+      return live.map(({ k, ttl, type, encoding, dump }, i) => {
+        const slot = valSlots[i]!;
+        const val = slot >= 0 ? valRows[slot] : undefined;
+        return [
+          Buffer.isBuffer(k) ? k.toString('utf8') : String(k),
+          type,
+          BigInt(ttl < 0 ? 0 : ttl), // PTTL -1 -> 0（永不过期）
+          encoding === null || encoding === undefined ? null : (Buffer.isBuffer(encoding) ? encoding.toString('utf8') : String(encoding)),
+          payloadOf(type, val),
+          dump === null || dump === undefined ? null : Buffer.from(dump as Uint8Array),
+        ];
+      });
     },
 
     close: async () => {

@@ -117,6 +117,32 @@ function isSingleWriterTarget(kind: ResolvedConnection['meta']['kind']): boolean
   return kind === 'sqlite';
 }
 
+/** 类型感知的分片键相等比较（处理 Date 毫秒精度、Uint8Array/Buffer 字节内容、bigint/number 等） */
+export function sameTransferKey(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a == null || b == null) return false;
+  if (a instanceof Date && b instanceof Date) {
+    return a.getTime() === b.getTime();
+  }
+  if (a instanceof Uint8Array && b instanceof Uint8Array) {
+    if (a.byteLength !== b.byteLength) return false;
+    return Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(
+      Buffer.from(b.buffer, b.byteOffset, b.byteLength),
+    );
+  }
+  if ((typeof a === 'bigint' || typeof a === 'number') && (typeof b === 'bigint' || typeof b === 'number')) {
+    if (typeof a === 'number' && !Number.isFinite(a)) return false;
+    if (typeof b === 'number' && !Number.isFinite(b)) return false;
+    if (typeof a === 'bigint' && typeof b === 'bigint') return a === b;
+    if (typeof a === 'number' && typeof b === 'number') return a === b;
+    const num = typeof a === 'number' ? a : (b as number);
+    const big = typeof a === 'bigint' ? a : (b as bigint);
+    return Number.isInteger(num) && BigInt(num) === big;
+  }
+  if (typeof a === 'string' && typeof b === 'string') return a === b;
+  return false;
+}
+
 /** 计算均匀分片采样偏移量（避免 i * batchSize 在大表上导致末分片严重倾斜） */
 export function computeShardOffsets(
   totalRows: number,
@@ -220,7 +246,7 @@ export function startTransferTask(
       if (cancelled) break;
       const key = await reader.keyAt(table, column, offset);
       if (key === null) break; // 边界越界（实际行数少于估计）：提前收口
-      if (prev !== null && String(key) === String(prev)) continue; // 键重复（同值多行）：跳过空区间
+      if (prev !== null && sameTransferKey(key, prev)) continue; // 键重复（同值多行）：跳过空区间
       bounds.push({ lo: prev, hi: key, index: bounds.length });
       prev = key;
     }
@@ -237,11 +263,12 @@ export function startTransferTask(
     prog: TransferTableProgress,
   ): Promise<boolean> {
     const keyIdx = Math.max(0, t.columns.findIndex((c) => c.name === column));
-    const attempt = async (): Promise<boolean> => {
-      let lo = shard.lo;
-      let loInclusive = true;
-      for (;;) {
-        if (cancelled) return false; // 取消中断：与「完整跑完」区分（表级 status 依赖此判定）
+    let lo = shard.lo;
+    let loInclusive = true;
+    let retries = 0;
+    for (;;) {
+      if (cancelled) return false; // 取消中断：与「完整跑完」区分（表级 status 依赖此判定）
+      try {
         const rows = await reader.readBatch(
           t.name,
           { mode: 'range', column, lo, loInclusive, hi: shard.hi },
@@ -254,18 +281,14 @@ export function startTransferTask(
         if (rows.length < batchSize) return true;
         const nextLo = rows[rows.length - 1]?.[keyIdx] ?? null;
         // 守恒断言：批间链式（k > lo）下 lastKey 不前进 = 结构漂移致列错位，恒取同一批 -> 死循环
-        if (!loInclusive && lo !== null && nextLo !== null && String(nextLo) === String(lo)) {
+        if (!loInclusive && lo !== null && nextLo !== null && sameTransferKey(nextLo, lo)) {
           throw new Error(`keyset 分片无进展（键 ${String(lo)}），已中止：源表结构可能在传输期间被变更`);
         }
         lo = nextLo;
         loInclusive = false; // 批间链式：k > lastKey 且 k < hi
-      }
-    };
-    for (let retries = 0; ; retries += 1) {
-      try {
-        return await attempt();
       } catch (e) {
         if (cancelled || retries >= SHARD_RETRIES) throw e;
+        retries += 1;
       }
     }
   }
@@ -397,6 +420,7 @@ export function startTransferTask(
       prog.status = 'failed';
       prog.error = e instanceof Error ? e.message : String(e);
       failures.push({ table: name, shard: -1, error: prog.error });
+      emit({ type: 'table', status: 'failed', table: name, rows: prog.rows, totalRows: prog.totalRows });
     } finally {
       await reader?.close().catch(() => {});
       await writer?.close().catch(() => {});
@@ -466,8 +490,14 @@ export function startTransferTask(
       for (const [table, indexes] of structIdx) {
         for (const idx of indexes) {
           if (cancelled) return;
-          // 索引键统一「表名.索引名」形态（mysql 索引名仅表内唯一）
-          if (existingIdx.has(normalizeIdxKey(`${table}.${idx.name}`))) continue;
+          // 索引键统一「表名.索引名」形态（PG 跨表冲突时可能已落为 表名_索引名，一并去重）
+          const prefixedName = `${table}_${idx.name}`.slice(0, 63);
+          if (
+            existingIdx.has(normalizeIdxKey(`${table}.${idx.name}`)) ||
+            existingIdx.has(normalizeIdxKey(`${table}.${prefixedName}`))
+          ) {
+            continue;
+          }
           if (writer.createIndex === undefined) continue;
           try {
             await writer.createIndex(table, idx);
@@ -728,9 +758,10 @@ export function startTransferTask(
     }
   }
 
-  // 主流程：先做目标端依赖规划，无边/规划失败走现状 FIFO 路径，
+  // 主流程：先发出 start 事件，再做目标端依赖规划，无边/规划失败走现状 FIFO 路径，
   // 有边走「删除趟 -> 清空趟 -> 门控装载趟」；表内分片并行仍在 runTable 内部
   void Promise.resolve().then(async () => {
+    emit({ type: 'start', status: 'running', tables: tables.map((t) => ({ ...t })) });
     const gate = await planGating();
     if (gate === null) {
       await runUngated();

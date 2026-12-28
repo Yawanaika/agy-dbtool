@@ -623,7 +623,7 @@ export function createAgyDbToolServer(dataDir?: string): {
         const projectPath = resolveModelProjectPath(requestedProj, roots, {
           envProject: process.env['AGY_DBTOOL_PROJECT'],
           fallbackActive: uiActive,
-          trustRequestedWhenNoRoots: true,
+          trustRequestedWhenNoRoots: false,
         });
         const allowedActions =
           name === 'db_query'
@@ -656,7 +656,7 @@ export function createAgyDbToolServer(dataDir?: string): {
             ? normalizeProjectKey(requestedProj)
             : roots[0] ?? uiState.activeProject ?? GLOBAL_PROJECT_KEY;
         const st = service.state(activeProject);
-        // 收窄 open_db_console 的 structuredContent，避免向模型泄露 knownProjects 与 auditTail；
+        // 收窄 open_db_console 的 structuredContent，避免向模型泄露 knownProjects、auditTail 与 consoleTabs/SQL 历史；
         // 前端加载后会经 app_state 拉取完整状态。
         const structured = {
           projectPath: st.projectPath,
@@ -664,7 +664,10 @@ export function createAgyDbToolServer(dataDir?: string): {
           grants: st.grants,
           directGrants: st.directGrants,
           globalGrants: st.globalGrants,
-          uiState: st.uiState,
+          uiState: {
+            ...(st.uiState.locale !== undefined ? { locale: st.uiState.locale } : {}),
+            ...(st.uiState.activeProject !== undefined ? { activeProject: st.uiState.activeProject } : {}),
+          },
           roots,
           initial: {
             tab: parsed.tab,

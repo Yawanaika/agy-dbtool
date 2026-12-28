@@ -30,6 +30,7 @@ import {
   quoteIdent,
 } from '../sql-shared/common.js';
 import { bareLikeDialect, buildFilterWhereSql, parseBrowseFilters } from '../sql-shared/filters.js';
+import { lexSql } from '../../guard/index.js';
 
 /** 两驱动的最小公共面（本适配器只用这些能力）。 */
 interface SqliteStatement {
@@ -115,14 +116,28 @@ export function resolveFile(conn: ResolvedConnection): string {
     if (p != null && String(p) !== '') return String(p);
   }
   if (conn.url) {
-    if (conn.url.startsWith('file://')) {
+    const u = conn.url.trim();
+    if (u.startsWith('file://')) {
       try {
-        return fileURLToPath(conn.url);
+        return fileURLToPath(u);
       } catch {
-        return decodeURIComponent(conn.url.slice('file://'.length));
+        return decodeURIComponent(u.slice('file://'.length));
       }
     }
-    return conn.url;
+    if (/^sqlite3?:\/\//i.test(u) || /^sqlite3?:/i.test(u)) {
+      const stripped = u.replace(/^sqlite3?:(?:\/\/)?/i, '');
+      const qIdx = stripped.indexOf('?');
+      const rawPath = qIdx >= 0 ? stripped.slice(0, qIdx) : stripped;
+      let decoded = rawPath;
+      try {
+        decoded = decodeURIComponent(rawPath);
+      } catch {
+        // keep rawPath
+      }
+      if (/^\/[A-Za-z]:\//.test(decoded)) decoded = decoded.slice(1);
+      return decoded;
+    }
+    return u;
   }
   throw new Error('sqlite 连接缺少文件路径（fields.database / fields.path 或 url）');
 }
@@ -144,6 +159,11 @@ export async function openRaw(
       driver === 'node:sqlite'
         ? new ctor(file, readOnly ? { readOnly: true } : {})
         : new ctor(file, readOnly ? { readonly: true, fileMustExist: true } : {});
+    try {
+      db.exec('PRAGMA busy_timeout = 5000');
+    } catch {
+      // ignore if driver or mode rejects PRAGMA
+    }
     return { db, driver };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -198,6 +218,30 @@ export async function createSqliteAdapter(
   /** close 幂等：node:sqlite 的 DatabaseSync.close() 二次调用抛 "database is not open"，
    *  重复 close 必须为 no-op。 */
   let closed = false;
+  let inTx = false;
+
+  const tx = {
+    begin: () =>
+      humanize('sqlite 事务开启', async () => {
+        if (closed) throw new Error('sqlite 连接已关闭');
+        if (readOnly) throw new Error('只读(ro)模式下不支持开启可写事务');
+        if (inTx) throw new Error('事务已开启，请勿重复 begin');
+        db.exec('BEGIN IMMEDIATE');
+        inTx = true;
+      }),
+    commit: () =>
+      humanize('sqlite 事务提交', async () => {
+        if (!inTx) throw new Error('没有进行中的事务');
+        inTx = false;
+        db.exec('COMMIT');
+      }),
+    rollback: () =>
+      humanize('sqlite 事务回滚', async () => {
+        if (!inTx) throw new Error('没有进行中的事务');
+        inTx = false;
+        db.exec('ROLLBACK');
+      }),
+  };
 
   /** 列名清单（内容搜索谓词用）：PRAGMA table_info 一次往返（describeTable 同源）。
    *  不走 stmtColumns——其旧 Node 降级路径对空结果集返回空列头，会误判「无列」。 */
@@ -211,6 +255,7 @@ export async function createSqliteAdapter(
   return {
     kind: 'sqlite',
     connId: conn.meta.id,
+    tx,
 
     testConnect: () =>
       humanize('sqlite 连接测试', async () => {
@@ -246,8 +291,18 @@ export async function createSqliteAdapter(
 
     execute: (statement, params) =>
       humanize('sqlite 执行失败', async (): Promise<ExecResult> => {
+        if (readOnly) {
+          throw new Error('只读(ro)模式下拒绝写操作(execute)');
+        }
+        const bindParams = params ?? [];
+        if (bindParams.length === 0 && lexSql(statement, 'sqlite').hasMultiStatement) {
+          db.exec(statement);
+          return {
+            message: '执行成功',
+          };
+        }
         const stmt = db.prepare(statement);
-        const info = stmt.run(...(params ?? []));
+        const info = stmt.run(...bindParams);
         const n = Number(info.changes);
         return {
           affectedRows: Number.isFinite(n) ? n : undefined,
@@ -363,6 +418,14 @@ export async function createSqliteAdapter(
       humanize('sqlite 关闭连接', async () => {
         if (closed) return; // 幂等：重复 close 为 no-op
         closed = true;
+        if (inTx) {
+          inTx = false;
+          try {
+            db.exec('ROLLBACK');
+          } catch {
+            // ignore rollback error during close
+          }
+        }
         db.close();
       }),
   };

@@ -152,6 +152,8 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
             reject(new DbToolError('READ_ONLY', err.message ?? '该连接为只读授权，拒绝写操作'));
           } else if (err.code === 'INVALID_CHALLENGE') {
             reject(new DbToolError('INVALID_CHALLENGE', err.message ?? '确认凭据无效，请重新发起'));
+          } else if (err.code === 'INVALID_ARGUMENT') {
+            reject(new DbToolError('INVALID_ARGUMENT', err.message ?? '参数或语句类型非法'));
           } else {
             reject(new Error(err.message ?? '脚本执行失败'));
           }

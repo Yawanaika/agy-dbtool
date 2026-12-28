@@ -64,6 +64,10 @@ export const AppRoot: React.FC = () => {
       ...st,
       knownProjects: st.knownProjects ?? prev?.knownProjects ?? [],
       auditTail: st.auditTail ?? prev?.auditTail ?? [],
+      uiState: {
+        ...(prev?.uiState ?? {}),
+        ...(st.uiState ?? {}),
+      },
       initial: st.initial ?? prev?.initial ?? initialRef.current,
     }));
     setProjectInput(st.projectPath || '*');

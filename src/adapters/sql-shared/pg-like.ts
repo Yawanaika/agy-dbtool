@@ -29,6 +29,26 @@ import {
 } from './common.js';
 import { buildFilterWhereSql, parseBrowseFilters, pgLikeDialect } from './filters.js';
 import { conciseServerInfo } from '../connect-feedback.js';
+import { sqlHead } from '../../guard/index.js';
+
+/** ro 模式下 query 允许的读语句首词白名单 */
+const PG_RO_READ_HEADS: ReadonlySet<string> = new Set([
+  'select',
+  'with',
+  'show',
+  'explain',
+  'table',
+  'values',
+]);
+
+function disambiguateColumns(rawNames: string[]): string[] {
+  const seen = new Map<string, number>();
+  return rawNames.map((name) => {
+    const count = (seen.get(name) ?? 0) + 1;
+    seen.set(name, count);
+    return count === 1 ? name : `${name} (${count})`;
+  });
+}
 
 /** 与 pg 驱动结构兼容的最小接口 */
 export interface PgLikeResult {
@@ -115,11 +135,14 @@ function resolvePgSsl(conn: ResolvedConnection, url?: string): Record<string, un
   }
 
   if (sslMode === 'disable') return undefined;
-  if (sslMode === 'verify-full' || sslMode === 'verify-ca') {
-    return { rejectUnauthorized: explicitReject ?? true };
-  }
-  if (conn.ssl || sslMode === 'require' || sslMode === 'prefer') {
-    return { rejectUnauthorized: explicitReject ?? false };
+  if (
+    sslMode === 'verify-full' ||
+    sslMode === 'verify-ca' ||
+    conn.ssl ||
+    sslMode === 'require' ||
+    sslMode === 'prefer'
+  ) {
+    return { rejectUnauthorized: explicitReject !== false };
   }
   return undefined;
 }
@@ -171,6 +194,17 @@ export function normalizeUrl(url: string, label = 'postgres'): NormalizedPgUrl {
   const userinfo = at >= 0 ? authority.slice(0, at + 1) : '';
   const hostPart = authority.slice(at + 1);
   const hosts = hostPart.split(',').map((seg) => {
+    if (seg.startsWith('[')) {
+      const bracketEnd = seg.indexOf(']');
+      if (bracketEnd < 0) return { host: seg };
+      const host = seg.slice(0, bracketEnd + 1);
+      const after = seg.slice(bracketEnd + 1);
+      if (after === '' || after === ':') return { host };
+      if (after.startsWith(':')) {
+        return { host, port: validPort(after.slice(1), 0, label) };
+      }
+      return { host: seg };
+    }
     const ci = seg.lastIndexOf(':');
     if (ci < 0) return { host: seg };
     const host = seg.slice(0, ci);
@@ -200,7 +234,8 @@ export async function pickHost(
   for (const h of hosts) {
     // urlUser/urlPassword 是调用方传入的内部凭据约定键，转成驱动的 user/password 后剔除
     const { urlUser, urlPassword, ...rest } = base;
-    const cfg: Record<string, unknown> = { ...rest, connectionString: undefined, host: h.host };
+    const probeHost = h.host.startsWith('[') && h.host.endsWith(']') ? h.host.slice(1, -1) : h.host;
+    const cfg: Record<string, unknown> = { ...rest, connectionString: undefined, host: probeHost };
     if (h.port != null) cfg.port = h.port;
     if (typeof urlUser === 'string' && urlUser !== '') cfg.user = urlUser;
     if (typeof urlPassword === 'string') cfg.password = urlPassword;
@@ -261,16 +296,23 @@ export async function pgLikePoolCfg(
     }
     const urlSsl = resolvePgSsl(conn, firstUrl);
     if (urlSsl && !base.ssl) base.ssl = urlSsl;
-    // 探测凭据自 prefix userinfo 解出（按最后一个 @ / 最后一个 : 分界）
+    // 探测凭据自 prefix userinfo 解出（按首个 ':' 分界，避免密码含 ':' 时被截断）
     if (prefix.endsWith('@')) {
       const body = prefix.slice(prefix.indexOf('://') + 3, -1);
-      const ci = body.lastIndexOf(':');
+      const ci = body.indexOf(':');
+      const safeDecode = (s: string): string => {
+        try {
+          return decodeURIComponent(s);
+        } catch {
+          return s;
+        }
+      };
       if (ci >= 0) {
-        const user = decodeURIComponent(body.slice(0, ci));
+        const user = safeDecode(body.slice(0, ci));
         if (user !== '') base.urlUser = user;
-        base.urlPassword = decodeURIComponent(body.slice(ci + 1));
+        base.urlPassword = safeDecode(body.slice(ci + 1));
       } else if (body !== '') {
-        base.urlUser = decodeURIComponent(body);
+        base.urlUser = safeDecode(body);
       }
     }
     const picked = await pickHost(driver, base, norm.hosts, masterOnly);
@@ -306,20 +348,11 @@ export async function createPgLikeAdapter(
   const { cfg, url: finalUrl } = await pgLikePoolCfg(kind, Driver, conn, 10);
   const pool = new Driver.Pool(cfg);
   const readOnly = opts?.mode === 'ro';
-  // 所有池（主池 + 跨库池）统一走此初始化。
-  // pg 约定：release(err) 若无等待者会 emit pool 'error'，无监听器会崩进程——无条件兜底。
-  // 服务器级 ro 强制（官方手段）：每个新连接会话设为只读事务，仅 ro 模式注册。
-  // fail-closed：SET 失败时 release(err) 让驱动销毁该连接、等待的 acquire 收到错误——
-  // 会话级只读是 ro 的最后防线，不允许静默降级成可写连接。
+  // 所有池（主池 + 跨库池）统一挂 error 监听兜底；
+  // 不在 'connect' 回调里异步调用 c.release(err) 以免与池/调用方并发二次 release 破坏池状态。
+  // ro 模式的会话只读强制改在 query 借出的连接上同步 await SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY。
   const setupPool = (p: PgLikePool): void => {
     p.on('error', () => {});
-    if (readOnly) {
-      p.on('connect', (c) => {
-        void c.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY').catch((err: unknown) => {
-          c.release(err instanceof Error ? err : new Error(String(err)));
-        });
-      });
-    }
   };
   setupPool(pool);
 
@@ -328,8 +361,13 @@ export async function createPgLikeAdapter(
   /** close 幂等标志：pg-pool 的 end() 二次调用会抛 "Called end on pool more than once"，
    *  重复 close 须为 no-op。 */
   let closed = false;
-  const run = (sql: string, params?: unknown[]): Promise<PgLikeResult> =>
-    txClient ? txClient.query(sql, params) : pool.query(sql, params);
+  const assertOpen = (): void => {
+    if (closed) throw new Error(`${kind} 连接已关闭：请重新连接后重试`);
+  };
+  const run = (sql: string, params?: unknown[]): Promise<PgLikeResult> => {
+    assertOpen();
+    return txClient ? txClient.query(sql, params) : pool.query(sql, params);
+  };
 
   // 跨库浏览（Navicat 行为）：树列出服务器上所有库，展开非连接库时用同一凭据开指向该库的池。
   // 池按库缓存复用；ro 模式下新池同样套会话只读。连接自身的库（fields.database 或 url 库名）直接复用主池。
@@ -345,6 +383,7 @@ export async function createPgLikeAdapter(
     }
   };
   const poolFor = (db: string | null): PgLikePool => {
+    assertOpen();
     if (!db || db === mainDb()) return pool;
     const cached = dbPools.get(db);
     if (cached) {
@@ -431,14 +470,38 @@ export async function createPgLikeAdapter(
   };
 
   function toQueryResult(res: PgLikeResult, maxRows?: number): QueryResult {
-    let columns: string[] = (res.fields ?? []).map((f) => f.name);
-    if (columns.length === 0 && res.rows.length > 0) {
-      columns = Object.keys(res.rows[0]!);
-    }
+    const rawNames: string[] = (res.fields ?? []).map((f) => f.name);
+    const fallbackNames =
+      rawNames.length === 0 && res.rows.length > 0 && !Array.isArray(res.rows[0])
+        ? Object.keys(res.rows[0]!)
+        : rawNames;
+    const columns = disambiguateColumns(fallbackNames);
     const truncated = maxRows !== undefined && maxRows > 0 && res.rows.length > maxRows;
     const slice = truncated ? res.rows.slice(0, maxRows) : res.rows;
-    const rows = slice.map((r) => columns.map((c) => normalizeCell(r[c])));
+    const rows = slice.map((r) =>
+      Array.isArray(r)
+        ? (r as unknown[]).map((v) => normalizeCell(v))
+        : fallbackNames.map((c) => normalizeCell((r as Record<string, unknown>)[c])),
+    );
     return { columns, rows, rowCount: rows.length, ...(truncated ? { truncated: true } : {}) };
+  }
+
+  function execClientQuery(
+    target: { query(text: string, values?: unknown[]): Promise<PgLikeResult> },
+    sql: string,
+    params: unknown[],
+    arrayMode: boolean,
+  ): Promise<PgLikeResult> {
+    if (arrayMode) {
+      return (
+        target.query as unknown as (cfg: {
+          text: string;
+          values?: unknown[];
+          rowMode: 'array';
+        }) => Promise<PgLikeResult>
+      )({ text: sql, values: params, rowMode: 'array' });
+    }
+    return target.query(sql, params);
   }
 
   /** 按目标库/模式执行 SQL：支持 "db"（跨库）与 "db.schema"（跨库 + 临时 search_path，结束 RESET 避免污染池） */
@@ -446,21 +509,73 @@ export async function createPgLikeAdapter(
     sql: string,
     params: unknown[] | undefined,
     database: string | undefined,
+    opts?: { arrayMode?: boolean; timeoutMs?: number },
   ): Promise<PgLikeResult> {
-    if (!database) return run(sql, params ?? []);
-    const dot = database.indexOf('.');
-    if (dot < 0) {
-      return poolFor(assertIdent(database, '数据库')).query(sql, params ?? []);
+    assertOpen();
+    const bindParams = params ?? [];
+    const arrayMode = opts?.arrayMode === true;
+    const timeoutMs =
+      typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? Math.floor(opts.timeoutMs)
+        : undefined;
+
+    if (txClient) {
+      if (database) {
+        const dot = database.indexOf('.');
+        const dbName = assertIdent(dot >= 0 ? database.slice(0, dot) : database, '数据库');
+        if (dot >= 0 || (mainDb() !== null && dbName !== mainDb())) {
+          throw new Error('事务进行中不支持跨库/跨模式路由，请先提交或回滚事务');
+        }
+      }
+      return execClientQuery(txClient, sql, bindParams, arrayMode);
     }
-    const dbName = assertIdent(database.slice(0, dot), '数据库');
-    const schemaName = assertIdent(database.slice(dot + 1), 'schema');
-    const client = await poolFor(dbName).connect();
+
+    let dbName: string | null = null;
+    let schemaName: string | null = null;
+    if (database) {
+      const dot = database.indexOf('.');
+      if (dot < 0) {
+        dbName = assertIdent(database, '数据库');
+      } else {
+        dbName = assertIdent(database.slice(0, dot), '数据库');
+        schemaName = assertIdent(database.slice(dot + 1), 'schema');
+      }
+    }
+
+    const targetPool = poolFor(dbName);
+    const needClient = readOnly || schemaName !== null || timeoutMs !== undefined;
+    if (!needClient) {
+      return execClientQuery(targetPool, sql, bindParams, arrayMode);
+    }
+
+    const client = await targetPool.connect();
+    let releaseErr: Error | undefined;
+    let setSearchPath = false;
+    let setTimeoutOk = false;
     try {
-      await client.query(`SET search_path TO ${quoteIdent(schemaName)}, public`);
-      return await client.query(sql, params ?? []);
+      if (readOnly) {
+        try {
+          await client.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY');
+        } catch (err) {
+          releaseErr = err instanceof Error ? err : new Error(String(err));
+          throw releaseErr;
+        }
+      }
+      if (schemaName !== null) {
+        await client.query(`SET search_path TO ${quoteIdent(schemaName)}, public`);
+        setSearchPath = true;
+      }
+      if (timeoutMs !== undefined) {
+        await client.query(`SET statement_timeout = ${timeoutMs}`);
+        setTimeoutOk = true;
+      }
+      return await execClientQuery(client, sql, bindParams, arrayMode);
     } finally {
-      await client.query('RESET search_path').catch(() => {});
-      client.release();
+      if (!releaseErr) {
+        if (setTimeoutOk) await client.query('RESET statement_timeout').catch(() => {});
+        if (setSearchPath) await client.query('RESET search_path').catch(() => {});
+      }
+      client.release(releaseErr);
     }
   }
 
@@ -490,6 +605,8 @@ export async function createPgLikeAdapter(
   const tx: TxHandle = {
     begin: () =>
       humanize(`${kind} 事务开启`, async () => {
+        assertOpen();
+        if (readOnly) throw new Error('只读(ro)模式下不支持开启可写事务');
         if (txClient) throw new Error('事务已开启，请勿重复 begin');
         txClient = await pool.connect();
         try {
@@ -531,6 +648,7 @@ export async function createPgLikeAdapter(
 
     testConnect: () =>
       humanize(`${kind} 连接测试`, async () => {
+        assertOpen();
         const res = await pool.query('SELECT version() AS v');
         const v = res.rows[0]?.v;
         // version() 是完整编译信息（110+ 字符），一键测试提示里只展示「产品 + 短版本」
@@ -539,14 +657,32 @@ export async function createPgLikeAdapter(
 
     query: (sql, params, database, queryOpts?: QueryExecOptions) =>
       humanize(`${kind} 查询失败`, async () => {
-        const res = await runTargeted(sql, params, database);
+        assertOpen();
+        if (readOnly) {
+          const head = sqlHead(sql, 'postgresql');
+          if (!PG_RO_READ_HEADS.has(head)) {
+            throw new Error(
+              '只读(ro)模式下 query 仅允许读语句（select/with/show/explain/table/values），写操作或状态变更请使用可写连接',
+            );
+          }
+        }
+        const res = await runTargeted(sql, params, database, {
+          arrayMode: true,
+          timeoutMs: queryOpts?.timeoutMs,
+        });
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
         return toQueryResult(res, maxRows);
       }),
 
-    execute: (statement, params, database) =>
+    execute: (statement, params, database, execOpts?: QueryExecOptions) =>
       humanize(`${kind} 执行失败`, async (): Promise<ExecResult> => {
-        const res = await runTargeted(statement, params, database);
+        assertOpen();
+        if (readOnly) {
+          throw new Error('只读(ro)模式下拒绝写操作(execute)');
+        }
+        const res = await runTargeted(statement, params, database, {
+          timeoutMs: execOpts?.timeoutMs,
+        });
         const n = res.rowCount;
         return {
           affectedRows: typeof n === 'number' ? n : undefined,
