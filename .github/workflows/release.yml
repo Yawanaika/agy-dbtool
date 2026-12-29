@@ -71,8 +71,73 @@ jobs:
           fi
           npm publish --tag "${{ steps.meta.outputs.dist_tag }}" --provenance --access public
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { execFileSync } from "node:child_process";
+            const tag = process.env.TAG || "";
+            const ver = tag.replace(/^v/, "");
+            const repo = process.env.REPO || "";
+            const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const md = fs.existsSync("CHANGELOG.md") ? fs.readFileSync("CHANGELOG.md", "utf8") : "";
+            const lines = md.split(/\r?\n/);
+            const startRe = new RegExp(`^## \\[?v?${esc(ver)}\\]?(?:\\s|$)`);
+            const start = lines.findIndex((l) => startRe.test(l));
+            if (start === -1) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=false\n");
+              process.exit(0);
+            }
+            let end = lines.length;
+            for (let i = start + 1; i < lines.length; i++) {
+              if (lines[i].startsWith("## ")) {
+                end = i;
+                break;
+              }
+            }
+            let body = lines.slice(start + 1, end).join("\n").trim();
+            if (!body) {
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=false\n");
+              process.exit(0);
+            }
+            if (repo && !body.includes("**Full Changelog**")) {
+              try {
+                const prev = execFileSync("git", ["describe", "--tags", "--abbrev=0", "--match", "v*", `${tag}^`], {
+                  encoding: "utf8",
+                  stdio: ["ignore", "pipe", "ignore"],
+                }).trim();
+                if (prev) {
+                  body += `\n\n**Full Changelog**: https://github.com/${repo}/compare/${prev}...${tag}`;
+                }
+              } catch {}
+            }
+            fs.writeFileSync("release-notes.md", `${body}\n`, "utf8");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_notes=true\n");
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAG=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "agy-dbtool ${TAG}" --notes-file release-notes.md $PRERELEASE_FLAG
+            else
+              gh release create "$TAG" --title "agy-dbtool ${TAG}" --notes-file release-notes.md $PRERELEASE_FLAG
+            fi
+          else
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              echo "GitHub release ${TAG} already exists and no CHANGELOG section found; skipping."
+            else
+              gh release create "$TAG" --title "agy-dbtool ${TAG}" --generate-notes $PRERELEASE_FLAG
+            fi
+          fi

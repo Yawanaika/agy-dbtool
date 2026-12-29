@@ -2,6 +2,12 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.2] - 2026-12-29
+
+### Changed
+- **Shared Core (`agy-plugin-kit` ^1.2.3)**: Upgraded `agy-plugin-kit` dependency to `^1.2.3`.
+- **Release Workflow & Changelog**: Updated `.github/workflows/release.yml` to automatically extract the matching version section from `CHANGELOG.md` (with automatic compare link and `--generate-notes` fallback) when publishing GitHub Releases, and aligned historical `1.0.x` changelog dates with git tags.
+
 ## [1.2.1] - 2026-12-28
 
 ### Security
@@ -69,19 +75,19 @@ All notable changes to `agy-dbtool` are documented in this file.
 - **MCP App UI**: Prevented `fetchState()` from clobbering `open_db_console` deep-links or saved language; kept `BrowsePanel` & `ConsolePanel` mounted on tab switches; switched `SqlEditor` to CodeMirror `Compartment.reconfigure` with dark-theme adaptive syntax colors and table schema autocomplete; fixed `TransferPanel` `'done'` status badge and dynamic PG schema picker; added pagination race protection, project cache clearing, and expandable/copyable cell details in `BrowsePanel`.
 - **Default Data Dir & Packaging**: Unified default data directory to `~/.gemini/antigravity/plugin_data/agy-dbtool`; switched license to MITNC-1.1 (`SEE LICENSE IN LICENSE`); removed unused `bson` and `@lezer/highlight` dependencies.
 
-## [1.0.3] - 2026-04-01
+## [1.0.3] - 2026-12-12
 
 - Added MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) across all tools.
 - Expanded end-to-end MCP server & app contract tests and patched dependency CVEs.
 
-## [1.0.2] - 2026-03-25
+## [1.0.2] - 2026-12-09
 
 - Synced npm metadata, added bilingual README (`README.md` / `README.zh.md`), console screenshots, and social preview.
 
-## [1.0.1] - 2026-03-20
+## [1.0.1] - 2026-12-08
 
 - Replaced blocked `window.confirm` dialogs inside iframe with in-app confirmation modals.
 
-## [1.0.0] - 2026-03-15
+## [1.0.0] - 2026-12-08
 
 - Initial release of `agy-dbtool`: 5 database engines (MySQL, PostgreSQL, SQLite, Redis, MongoDB), native SEP-1865 MCP App console, project-scoped `ro`/`rw` grants, danger confirmation challenges, sandboxed script runner, and cross-DB transfer.
