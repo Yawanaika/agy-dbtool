@@ -302,7 +302,7 @@ export const BrowsePanel: React.FC<Props> = ({
             offset,
             withTotal: true,
           });
-    // 丢弃已过期的旧请求响应，防止快速翻页竞态
+    // 丢弃已过期的旧请求响应，防止快速翻页竞态；请求失败时不覆盖已生效的 page 与 appliedFilters
     if (reqSeqRef.current[tabKey] !== seq) return;
     setTabs((prev) =>
       prev.map((tb) =>
@@ -310,10 +310,16 @@ export const BrowsePanel: React.FC<Props> = ({
           ? {
               ...tb,
               loading: false,
-              page,
-              appliedFilters,
-              data: res.ok ? (res.data ?? null) : tb.data,
-              error: res.ok ? undefined : (res.error ?? 'Query failed'),
+              ...(res.ok
+                ? {
+                    page,
+                    appliedFilters,
+                    data: res.data ?? null,
+                    error: undefined,
+                  }
+                : {
+                    error: res.error ?? 'Query failed',
+                  }),
             }
           : tb,
       ),
@@ -487,6 +493,9 @@ export const BrowsePanel: React.FC<Props> = ({
               className="btn btn-sm btn-icon"
               title={t(locale, 'refresh')}
               onClick={() => {
+                setExpandedConn({});
+                setExpandedDb({});
+                setExpandedSchema({});
                 setDbsByConn({});
                 setSchemasByDb({});
                 setTablesByLoc({});

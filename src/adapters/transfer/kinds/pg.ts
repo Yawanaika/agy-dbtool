@@ -421,15 +421,23 @@ export function createPgTransferWriter(
       const pk = pkCols.length > 0 ? `, PRIMARY KEY (${pkCols.join(', ')})` : '';
       const qualified = `${quoteIdent(schema)}.${quoteIdent(table.name)}`;
       await pool.query(`CREATE TABLE ${qualified} (${defs.join(', ')}${pk})`);
-      // 注释随迁：pg 官方 COMMENT ON 形态（失败仅影响注释本身，由调用方隔离）
+      // 注释随迁：pg 官方 COMMENT ON 形态（失败仅影响注释本身，不阻断建表）
       if (table.comment != null && table.comment !== '') {
-        await pool.query(`COMMENT ON TABLE ${qualified} IS ${pgQuoteLit(table.comment)}`);
+        try {
+          await pool.query(`COMMENT ON TABLE ${qualified} IS ${pgQuoteLit(table.comment)}`);
+        } catch {
+          // best-effort comment migration
+        }
       }
       for (const c of table.columns) {
         if (c.comment == null || c.comment === '') continue;
-        await pool.query(
-          `COMMENT ON COLUMN ${qualified}.${quoteIdent(c.name)} IS ${pgQuoteLit(c.comment)}`,
-        );
+        try {
+          await pool.query(
+            `COMMENT ON COLUMN ${qualified}.${quoteIdent(c.name)} IS ${pgQuoteLit(c.comment)}`,
+          );
+        } catch {
+          // best-effort comment migration
+        }
       }
     },
 

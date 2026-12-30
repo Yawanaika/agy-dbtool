@@ -12,7 +12,6 @@
  *  - UI Resource:
  *      `ui://agy-dbtool/app.html` (`text/html;profile=mcp-app`)
  */
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
@@ -26,39 +25,31 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import {
+  APP_MIME_TYPE,
+  APP_ONLY_META,
+  createAppErr,
   createAppHtmlReader,
+  createAppOk,
   createRootsResolver,
   isDirectEntrypoint,
   parseCliFlag,
+  readPackageVersion,
   resolveModelProjectPath,
   setupGracefulShutdown,
   truncateUtf8,
 } from 'agy-plugin-kit/mcp';
 import type { DbKind } from '../adapters/types.js';
 import { DbToolError, DbToolService, handleToolAction, type ToolActionArgs } from '../manager.js';
-import { DbToolStore, GLOBAL_PROJECT_KEY, normalizeProjectKey } from '../store/index.js';
+import { DbToolStore, GLOBAL_PROJECT_KEY } from '../store/index.js';
 
 export const APP_RESOURCE_URI = 'ui://agy-dbtool/app.html';
-export const APP_MIME_TYPE = 'text/html;profile=mcp-app';
+export { APP_MIME_TYPE };
 
 const MODEL_OUTPUT_MAX_BYTES = 64 * 1024;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_APP_HTML_PATH = path.resolve(__dirname, '../app/index.html');
-const PKG_JSON_PATH = path.resolve(__dirname, '../../package.json');
 
 const readAppHtml = createAppHtmlReader(DEFAULT_APP_HTML_PATH, 'AGY_DBTOOL_APP_HTML', 'AGY DB Tool');
-
-function readPackageVersion(): string {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(PKG_JSON_PATH, 'utf8')) as { version?: unknown };
-    if (typeof pkg.version === 'string' && pkg.version.trim() !== '') {
-      return pkg.version.trim();
-    }
-  } catch {
-    // fallback
-  }
-  return '1.1.0';
-}
 
 /* ---------------- Zod Input Validation Schemas ---------------- */
 
@@ -203,8 +194,6 @@ function checkAborted(signal?: AbortSignal): void {
   }
 }
 
-const APP_ONLY_META = { ui: { visibility: ['app'] } };
-
 const TOOLS: Tool[] = [
   {
     name: 'db_query',
@@ -220,7 +209,7 @@ Context references:
 
 Actions:
 - list_connections: list redacted connections with their effective ro/rw grant for this workspace.
-- schema: inspect databases (no database/table), tables (with database), or columns (with table).
+- schema: inspect databases (no database/table), tables (with database; for PostgreSQL pass "db.schema" or "schema" to list tables in a specific database/schema), or columns (with table and optional database/"db.schema").
 - preview: paginate table rows, limit <= 50 (conn_id, table, database?, limit?, offset?).
 - query: read-only SQL/command (conn_id, sql, params?, database?, challenge_id? — capped at 500 rows).`,
     annotations: {
@@ -513,33 +502,21 @@ Actions:
 ];
 
 function appOk(data: unknown) {
-  const payload = { ok: true, data };
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-    structuredContent: payload,
-    isError: false,
-  };
+  return { ...createAppOk(data), isError: false };
 }
 
 function appErr(e: unknown) {
   const code = e instanceof DbToolError ? e.code : 'DRIVER_ERROR';
   const error = e instanceof Error ? e.message : String(e);
-  const payload = { ok: false, code, error };
-  return {
-    content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-    structuredContent: payload,
-    isError: false, // keep structured error parseable cleanly by the app without SDK throwing opaque errors
-  };
+  // keep structured error parseable cleanly by the app without SDK throwing opaque errors
+  return createAppErr(code, error, undefined, { isError: false });
 }
 
 function maybeConfirm(res: unknown) {
   if (res && typeof res === 'object' && (res as { needConfirmation?: boolean }).needConfirmation === true) {
-    const payload = { ok: false, code: 'NEEDS_CONFIRMATION', ...(res as Record<string, unknown>) };
-    return {
-      content: [{ type: 'text' as const, text: JSON.stringify(payload) }],
-      structuredContent: payload,
-      isError: false,
-    };
+    const nc = res as Record<string, unknown>;
+    const reason = typeof nc.reason === 'string' ? nc.reason : 'Dangerous operation requires confirmation';
+    return createAppErr('NEEDS_CONFIRMATION', reason, nc, { isError: false });
   }
   return appOk(res);
 }
@@ -560,7 +537,7 @@ export function createAgyDbToolServer(dataDir?: string): {
 } {
   const store = new DbToolStore(dataDir);
   const service = new DbToolService(store);
-  const version = readPackageVersion();
+  const version = readPackageVersion(import.meta.url, '../../package.json', '1.2.2');
 
   const server = new Server(
     { name: 'agy-dbtool', version },
@@ -650,11 +627,11 @@ export function createAgyDbToolServer(dataDir?: string): {
         const roots = await rootsResolver.getRoots();
         checkAborted(signal);
         const uiState = service.getUiState();
-        const requestedProj = parsed.project_path?.trim() ?? '';
-        const activeProject =
-          requestedProj !== ''
-            ? normalizeProjectKey(requestedProj)
-            : roots[0] ?? uiState.activeProject ?? GLOBAL_PROJECT_KEY;
+        const activeProject = resolveModelProjectPath(parsed.project_path, roots, {
+          envProject: process.env['AGY_DBTOOL_PROJECT'],
+          fallbackActive: uiState.activeProject,
+          trustRequestedWhenNoRoots: false,
+        });
         const st = service.state(activeProject);
         // 收窄 open_db_console 的 structuredContent，避免向模型泄露 knownProjects、auditTail 与 consoleTabs/SQL 历史；
         // 前端加载后会经 app_state 拉取完整状态。
@@ -756,6 +733,7 @@ export function createAgyDbToolServer(dataDir?: string): {
                 fields: p.fields && typeof p.fields === 'object' ? (p.fields as Record<string, unknown>) : undefined,
                 ssl: typeof p.ssl === 'boolean' ? p.ssl : undefined,
                 connId: typeof p.connId === 'string' && p.connId !== '' ? p.connId : undefined,
+                clearUrl: p.clearUrl === true,
               }),
             );
           case 'export':

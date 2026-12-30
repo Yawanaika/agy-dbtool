@@ -24,6 +24,7 @@ import { TransferPanel } from './components/TransferPanel';
 
 export const AppRoot: React.FC = () => {
   const [connected, setConnected] = useState(false);
+  const [connectError, setConnectError] = useState<string>('');
   const [canSendMessage, setCanSendMessage] = useState(false);
   const [state, setState] = useState<AppServerState | null>(null);
   const [activeTab, setActiveTab] = useState<PanelTab>('browse');
@@ -94,6 +95,7 @@ export const AppRoot: React.FC = () => {
       ...(proj ? { projectPath: proj } : {}),
     });
     if (res.ok && res.data) {
+      setConnectError('');
       const nextData = res.data;
       setState((prev) => ({
         ...nextData,
@@ -114,12 +116,36 @@ export const AppRoot: React.FC = () => {
           setActiveTab('grants');
         }
       }
+    } else if (!res.ok) {
+      const msg = res.error ?? 'Failed to load DB Tool state';
+      setConnectError(msg);
+      showToast(msg);
     }
-  }, []);
+  }, [showToast]);
+
+  const connectAndLoad = useCallback(async () => {
+    setConnectError('');
+    try {
+      if (!connected) {
+        const info = await bridge.connect();
+        setConnected(true);
+        setCanSendMessage(info.canSendMessage);
+        if (info.hostContext?.locale && !localeLockedRef.current) {
+          setLocale(info.hostContext.locale.toLowerCase().startsWith('zh') ? 'zh' : 'en');
+        }
+      }
+      await fetchState(incomingProjectRef.current);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to connect to MCP host';
+      setConnectError(msg);
+      showToast(msg);
+    }
+  }, [connected, fetchState, showToast]);
 
   useEffect(() => {
     bridge.setListeners({
       onToolResult: (st) => {
+        setConnectError('');
         applyIncomingState(st);
       },
       onHostContext: (ctx) => {
@@ -141,7 +167,9 @@ export const AppRoot: React.FC = () => {
         }
         await fetchState(incomingProjectRef.current);
       } catch (e) {
-        showToast(e instanceof Error ? e.message : 'Failed to connect to MCP host');
+        const msg = e instanceof Error ? e.message : 'Failed to connect to MCP host';
+        setConnectError(msg);
+        showToast(msg);
       }
     })();
   }, [applyIncomingState, fetchState, showToast]);
@@ -304,8 +332,20 @@ export const AppRoot: React.FC = () => {
 
       <main className="app-body">
         {!connected || !state ? (
-          <div className="panel-scroll muted" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            Connecting to Antigravity MCP host…
+          <div
+            className="panel-scroll muted"
+            style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10 }}
+          >
+            {connectError ? (
+              <>
+                <div style={{ color: 'var(--text-danger)', maxWidth: 460, textAlign: 'center' }}>{connectError}</div>
+                <button className="btn btn-primary btn-sm" onClick={() => void connectAndLoad()}>
+                  <RefreshCw size={12} /> {locale === 'zh' ? '重试连接' : 'Retry'}
+                </button>
+              </>
+            ) : (
+              'Connecting to Antigravity MCP host…'
+            )}
           </div>
         ) : (
           <>

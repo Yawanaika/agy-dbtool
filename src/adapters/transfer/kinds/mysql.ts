@@ -408,7 +408,10 @@ export function createMysqlTransferWriter(raw: MysqlRaw, writeMode: WriteMode = 
         if (!c.nullable) d += ' NOT NULL';
         if (c.default != null) {
           const expr = safeDefaultExpr(c.default);
-          if (expr != null) d += ` DEFAULT ${expr}`;
+          if (expr != null) {
+            const safeMysqlExpr = expr.startsWith("'") ? expr.replaceAll('\\', '\\\\') : expr;
+            d += ` DEFAULT ${safeMysqlExpr}`;
+          }
         }
         if (isAutoInt) d += ' AUTO_INCREMENT';
         if (c.comment != null && c.comment !== '') d += ` COMMENT ${mysqlQuoteLit(c.comment)}`;

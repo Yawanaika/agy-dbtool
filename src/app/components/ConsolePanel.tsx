@@ -38,14 +38,28 @@ interface TabRuntime {
 }
 
 /** 严格只读 SQL 起始关键字（与后端 guard 保持一致，不含 use / set） */
-const SQL_READ_HEADS = new Set(['select', 'with', 'show', 'describe', 'desc', 'explain', 'help', 'table', 'pragma']);
+const SQL_READ_HEADS = new Set([
+  'select', 'with', 'show', 'describe', 'desc', 'explain', 'help', 'table', 'values', 'pragma',
+]);
 
-/** 完整 Redis 读命令白名单（与后端 src/adapters/redis/index.ts READ_COMMANDS 对齐；不含 SELECT） */
+const SQLITE_READ_PRAGMAS_WITH_ARG = new Set([
+  'table_info', 'table_xinfo', 'index_list', 'index_info', 'index_xinfo',
+  'foreign_key_list', 'integrity_check', 'quick_check',
+]);
+
+const SQLITE_READ_PRAGMAS_NO_ARG = new Set([
+  'database_list', 'compile_options', 'encoding', 'journal_mode', 'page_size',
+  'page_count', 'freelist_count', 'user_version', 'schema_version', 'application_id',
+  'foreign_keys', 'synchronous', 'cache_size', 'busy_timeout', 'temp_store',
+  'wal_autocheckpoint', 'collation_list', 'module_list', 'function_list', 'pragma_list',
+]);
+
+/** 完整 Redis 读命令白名单（含需确认的只读危险命令 KEYS/SORT_RO，不含 SELECT） */
 const REDIS_READ_COMMANDS = new Set([
   'GET', 'MGET', 'EXISTS', 'TYPE', 'HGET', 'HGETALL', 'HKEYS', 'HVALS', 'HLEN',
   'LRANGE', 'LLEN', 'SMEMBERS', 'SCARD', 'SISMEMBER', 'ZRANGE', 'ZSCORE',
   'ZCARD', 'ZRANK', 'XLEN', 'XRANGE', 'SCAN', 'DBSIZE', 'INFO',
-  'TTL', 'PTTL', 'GETRANGE', 'STRLEN', 'OBJECT', 'MEMORY',
+  'TTL', 'PTTL', 'GETRANGE', 'STRLEN', 'OBJECT', 'MEMORY', 'KEYS', 'SORT_RO',
 ]);
 
 const MONGO_READ_OPS = new Set([
@@ -53,9 +67,168 @@ const MONGO_READ_OPS = new Set([
   'distinct', 'listCollections', 'dbStats', 'collStats', 'indexes',
 ]);
 
+const CLIENT_SQL_LOCKING_READ_RE = /\bfor\s+(?:update|no\s+key\s+update)\b/i;
+const CLIENT_SQL_WRITE_BODY_RE =
+  /\b(insert|update|delete|merge|drop|alter|truncate|replace|create|grant|revoke|attach|detach)\b/i;
+const CLIENT_SQL_INTO_FILE_RE = /\binto\s+(outfile|dumpfile)\b/i;
+
 const SLOW_QUERY_MS = 500;
 
-function classifyClientOp(kind: ConnectionMeta['kind'] | undefined, stmt: string): 'query' | 'execute' {
+function stripClientSql(stmt: string, kind: ConnectionMeta['kind'] | undefined): { code: string; identCode: string } {
+  const isMysql = kind === 'mysql' || kind === undefined;
+  const isPg = kind === 'postgresql';
+  const len = stmt.length;
+  const out: string[] = [];
+  const identOut: string[] = [];
+  let i = 0;
+  let inCond = false;
+
+  while (i < len) {
+    const ch = stmt[i]!;
+    const next = i + 1 < len ? stmt[i + 1]! : '';
+
+    if (isMysql && inCond && ch === '*' && next === '/') {
+      inCond = false;
+      out.push(' ');
+      identOut.push(' ');
+      i += 2;
+      continue;
+    }
+    if (
+      ch === '-' &&
+      next === '-' &&
+      (!isMysql || i + 2 >= len || /[\s\x00-\x1f]/.test(stmt[i + 2]!))
+    ) {
+      i += 2;
+      while (i < len && stmt[i] !== '\n' && stmt[i] !== '\r') i += 1;
+      out.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+    if (isMysql && ch === '#') {
+      i += 1;
+      while (i < len && stmt[i] !== '\n' && stmt[i] !== '\r') i += 1;
+      out.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      if (isMysql && i + 2 < len && stmt[i + 2] === '!') {
+        i += 3;
+        while (i < len && stmt[i]! >= '0' && stmt[i]! <= '9') i += 1;
+        inCond = true;
+      } else if (isPg) {
+        let depth = 1;
+        i += 2;
+        while (i < len && depth > 0) {
+          if (stmt[i] === '/' && stmt[i + 1] === '*') {
+            depth += 1;
+            i += 2;
+          } else if (stmt[i] === '*' && stmt[i + 1] === '/') {
+            depth -= 1;
+            i += 2;
+          } else {
+            i += 1;
+          }
+        }
+      } else {
+        const end = stmt.indexOf('*/', i + 2);
+        i = end >= 0 ? end + 2 : len;
+      }
+      out.push(' ');
+      identOut.push(' ');
+      continue;
+    }
+    if (isPg && (ch === 'E' || ch === 'e') && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(stmt[i - 1]!))) {
+      i += 2;
+      while (i < len) {
+        const c = stmt[i]!;
+        if (c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (stmt[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out.push(" ' ' ");
+      identOut.push(" ' ' ");
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < len) {
+        const c = stmt[i]!;
+        if (isMysql && c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (c === "'") {
+          if (stmt[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out.push(" ' ' ");
+      identOut.push(" ' ' ");
+      continue;
+    }
+    if (ch === '"' || ch === '`') {
+      const q = ch;
+      i += 1;
+      const buf: string[] = [];
+      while (i < len) {
+        const c = stmt[i]!;
+        if (isMysql && q === '"' && c === '\\' && i + 1 < len) {
+          buf.push(stmt[i + 1]!);
+          i += 2;
+          continue;
+        }
+        if (c === q) {
+          if (stmt[i + 1] === q) {
+            buf.push(q);
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        buf.push(c);
+        i += 1;
+      }
+      out.push(' _q_ ');
+      identOut.push(' ', buf.join(''), ' ');
+      continue;
+    }
+    if (isPg && ch === '$') {
+      const m = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/.exec(stmt.slice(i));
+      if (m) {
+        const tag = m[0];
+        const endIdx = stmt.indexOf(tag, i + tag.length);
+        i = endIdx >= 0 ? endIdx + tag.length : len;
+        out.push(" ' ' ");
+        identOut.push(" ' ' ");
+        continue;
+      }
+    }
+    out.push(ch);
+    identOut.push(ch);
+    i += 1;
+  }
+  return { code: out.join(''), identCode: identOut.join('') };
+}
+
+export function classifyClientOp(kind: ConnectionMeta['kind'] | undefined, stmt: string): 'query' | 'execute' {
   if (kind === 'redis') {
     const s = stmt.trim();
     const head = (
@@ -79,17 +252,27 @@ function classifyClientOp(kind: ConnectionMeta['kind'] | undefined, stmt: string
       return 'execute';
     }
   }
-  const clean = stmt
-    .replace(/\/\*(?!!)[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n]*/g, ' ')
-    .replace(/#[^\n]*/g, ' ')
-    .trim();
-  const m = /^[\s(]*([a-zA-Z_]+)/.exec(clean);
+  const { code, identCode } = stripClientSql(stmt, kind);
+  if (/;\s*\S/.test(code)) return 'execute';
+  const m = /^[\s(]*([a-zA-Z_]+)/.exec(code.trim());
   const head = m?.[1]?.toLowerCase() ?? '';
-  if (head === 'pragma' && (/=/.test(clean) || /\(\s*[^)\s]/.test(clean))) {
-    return 'execute';
+  if (head === 'pragma') {
+    if (kind !== 'sqlite') return 'execute';
+    const pm = /^pragma\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?([a-z_][a-z0-9_]*)\s*([\s\S]*)$/i.exec(identCode.trim());
+    const name = pm?.[1]?.toLowerCase() ?? '';
+    const tail = (pm?.[2] ?? '').replace(/;\s*$/, '').trim();
+    const hasAssign = /=/.test(code);
+    const hasArg = /\(\s*[^)\s]/.test(code);
+    const okWithArg = SQLITE_READ_PRAGMAS_WITH_ARG.has(name) && !hasAssign && (tail === '' || /^\([^)]*\)$/.test(tail));
+    const okNoArg = SQLITE_READ_PRAGMAS_NO_ARG.has(name) && !hasAssign && !hasArg && (tail === '' || /^\(\s*\)$/.test(tail));
+    return okWithArg || okNoArg ? 'query' : 'execute';
   }
-  return SQL_READ_HEADS.has(head) ? 'query' : 'execute';
+  if (!SQL_READ_HEADS.has(head)) return 'execute';
+  if (CLIENT_SQL_INTO_FILE_RE.test(code)) return 'execute';
+  if (kind === 'postgresql' && /\binto\b/i.test(code)) return 'execute';
+  if (CLIENT_SQL_LOCKING_READ_RE.test(code)) return 'execute';
+  if (CLIENT_SQL_WRITE_BODY_RE.test(code)) return 'execute';
+  return 'query';
 }
 
 function isQueryResult(r: unknown): r is QueryResult {
@@ -142,11 +325,34 @@ export const ConsolePanel: React.FC<Props> = ({
   });
   const [activeId, setActiveId] = useState<string>(() => savedActiveId || tabs[0]?.id || 'tab-1');
   const [runtime, setRuntime] = useState<Record<string, TabRuntime>>({});
+  const runtimeRef = useRef<Record<string, TabRuntime>>(runtime);
+  runtimeRef.current = runtime;
   const [showHistory, setShowHistory] = useState(false);
   const [schemaCache, setSchemaCache] = useState<Record<string, Record<string, string[]>>>({});
   const appliedInitialRef = useRef<string>('');
   const hydratedSavedRef = useRef<boolean>(Boolean(savedTabs && savedTabs.length > 0));
   const dirtyTabsRef = useRef<boolean>(false);
+
+  // 当授权连接列表变化（切换项目 / 增删连接 / 调整授权）时，校正未处于事务中的过期/空 connId
+  const authConnIdsKey = authConns.map((c) => c.id).join('\0');
+  useEffect(() => {
+    const validIds = new Set(authConns.map((c) => c.id));
+    const fallbackId = authConns[0]?.id ?? '';
+    setTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tb) => {
+        if (runtimeRef.current[tb.id]?.txToken) return tb;
+        if (!tb.connId || !validIds.has(tb.connId)) {
+          if (tb.connId === fallbackId) return tb;
+          changed = true;
+          return { ...tb, connId: fallbackId, database: '' };
+        }
+        return tb;
+      });
+      return changed ? next : prev;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authConnIdsKey]);
 
   // 当 open_db_console 剥离 consoleTabs 后由 app_state 异步回填时，在不覆盖用户新编辑的前提下水合历史标签
   useEffect(() => {
@@ -370,6 +576,7 @@ export const ConsolePanel: React.FC<Props> = ({
     const durationMs = Math.round(performance.now() - t0);
     if (!res.ok && res.code === 'NEEDS_CONFIRMATION' && res.challengeId) {
       updateRt(tabId, { running: false });
+      const extra = res as unknown as { database?: string; paramsSummary?: string };
       onDangerConfirm(
         {
           code: 'NEEDS_CONFIRMATION',
@@ -378,6 +585,8 @@ export const ConsolePanel: React.FC<Props> = ({
           statement: res.statement ?? text,
           danger: 'danger',
           reason: res.reason ?? 'Dangerous statement',
+          ...(extra.database ? { database: extra.database } : {}),
+          ...(extra.paramsSummary ? { paramsSummary: extra.paramsSummary } : {}),
         },
         async (cid) => {
           await executeStatement(rawText, cid);

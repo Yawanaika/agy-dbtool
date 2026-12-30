@@ -14,7 +14,7 @@
  * payload 路径补 PEXPIRE/PERSIST（SET 不清旧 TTL）。
  */
 import { createClient, RESP_TYPES } from 'redis';
-import { buildUrl } from '../../redis/index.js';
+import { buildUrl, resolveRedisSocketOptions } from '../../redis/index.js';
 import type { ResolvedConnection } from '../../types.js';
 import type {
   ShardKeyType,
@@ -498,11 +498,7 @@ async function openRaw(rc: ResolvedConnection): Promise<RedisRawClient> {
         [RESP_TYPES.MAP]: Map,
       },
     },
-    socket: {
-      connectTimeout: 5000,
-      reconnectStrategy: (retries: number) =>
-        retries >= 5 ? new Error('Redis 连接重试超限（5次）') : Math.min(retries * 100, 1000),
-    },
+    socket: resolveRedisSocketOptions(rc, url),
   });
   // EventEmitter 异常会绕过编排层 try/catch 直接崩宿主进程，必须显式吞掉
   client.on('error', () => {});

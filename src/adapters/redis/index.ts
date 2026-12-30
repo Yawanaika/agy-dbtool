@@ -10,6 +10,7 @@
  */
 import { createClient, type RedisClientType } from 'redis';
 import { validPort } from '../sql-shared/common.js';
+import { redactUrl } from '../../store/connections.js';
 import type {
   AccessMode,
   AdapterFactory,
@@ -152,6 +153,51 @@ function connSsl(fields: Record<string, unknown> | undefined): boolean {
   return fields?.ssl === true || fields?.tls === true;
 }
 
+export type RedisResolvedSocketOptions =
+  | {
+      connectTimeout: number;
+      reconnectStrategy: (retries: number) => number | Error;
+      tls: true;
+      rejectUnauthorized: boolean;
+    }
+  | {
+      connectTimeout: number;
+      reconnectStrategy: (retries: number) => number | Error;
+    };
+
+/**
+ * 统一解析 Redis socket & TLS 配置（浏览适配器与传输读写端共用）：
+ * - 在 redis:// URL 上显式开启 conn.ssl 或 fields.ssl/tls 时升级 TLS；
+ * - rediss:// URL 或开启 TLS 时默认校验证书（rejectUnauthorized: true），仅在显式配置 sslRejectUnauthorized: false 时放行自签名证书。
+ */
+export function resolveRedisSocketOptions(
+  conn: ResolvedConnection,
+  baseUrl?: string,
+): RedisResolvedSocketOptions {
+  const f = conn.fields;
+  const explicitReject =
+    typeof f?.sslRejectUnauthorized === 'boolean'
+      ? f.sslRejectUnauthorized
+      : typeof f?.rejectUnauthorized === 'boolean'
+        ? f.rejectUnauthorized
+        : undefined;
+  const urlIsTls = typeof baseUrl === 'string' && /^rediss:\/\//i.test(baseUrl);
+  const wantsTls = urlIsTls || conn.ssl === true || connSsl(f);
+  const base = {
+    connectTimeout: 5000,
+    reconnectStrategy: (retries: number) =>
+      retries >= 5 ? new Error('Redis 重连次数超限（5次）') : Math.min(retries * 100, 1000),
+  };
+  if (wantsTls) {
+    return {
+      ...base,
+      tls: true,
+      rejectUnauthorized: explicitReject !== false,
+    };
+  }
+  return base;
+}
+
 export interface RedisAdapterOptions {
   mode?: AccessMode;
   /** 测试注入：跳过真实连接 */
@@ -199,11 +245,7 @@ export async function createRedisAdapter(
   const mode: AccessMode = opts?.mode ?? 'rw';
   const defaultDbIdx = defaultRedisDbIndex(conn);
   const baseUrl = opts?.client ? undefined : (conn.url ?? buildUrl(conn.fields, conn.ssl));
-  const socketOpts = {
-    connectTimeout: 5000,
-    reconnectStrategy: (retries: number) =>
-      retries >= 5 ? new Error('Redis 重连次数超限（5次）') : Math.min(retries * 100, 1000),
-  };
+  const socketOpts = resolveRedisSocketOptions(conn, baseUrl);
   let client: RedisClientType;
   if (opts?.client) {
     client = opts.client as RedisClientType;
@@ -220,11 +262,11 @@ export async function createRedisAdapter(
     try {
       await client.connect();
     } catch (e) {
-      throw new Error(`Redis 连接失败（${sanitizeUrl(baseUrl!)}）：${e instanceof Error ? e.message : String(e)}`);
+      throw new Error(`Redis 连接失败（${redactUrl(baseUrl!)}）：${e instanceof Error ? e.message : String(e)}`);
     }
   }
 
-  const dbClients = new Map<number, RedisClientType>();
+  const dbClients = new Map<number, Promise<RedisClientType>>();
   let closed = false;
 
   async function clientFor(database?: string): Promise<RedisClientType> {
@@ -240,27 +282,37 @@ export async function createRedisAdapter(
     while (dbClients.size >= MAX_DB_CLIENTS) {
       const oldestKey = dbClients.keys().next().value;
       if (oldestKey === undefined) break;
-      const oldest = dbClients.get(oldestKey);
+      const oldestPromise = dbClients.get(oldestKey);
       dbClients.delete(oldestKey);
-      void oldest?.quit().catch(() => {});
+      void oldestPromise?.then((c) => c.quit().catch(() => {})).catch(() => {});
     }
-    let dup: RedisClientType;
-    const dupFn = (client as unknown as { duplicate?: (o?: { database?: number }) => RedisClientType }).duplicate;
-    if (typeof dupFn === 'function') {
-      dup = dupFn.call(client, { database: targetDb });
-    } else if (baseUrl !== undefined) {
-      dup = createClient({ url: baseUrl, database: targetDb, socket: socketOpts }) as unknown as RedisClientType;
-    } else {
-      throw new Error(`当前 Redis 客户端不支持按库路由（db${targetDb}）`);
-    }
-    if (typeof (dup as unknown as { on?: unknown }).on === 'function') {
-      (dup as unknown as { on: (ev: string, cb: (err: unknown) => void) => void }).on('error', () => {});
-    }
-    if (typeof (dup as unknown as { connect?: unknown }).connect === 'function') {
-      await dup.connect();
-    }
-    dbClients.set(targetDb, dup);
-    return dup;
+    const pending = (async (): Promise<RedisClientType> => {
+      let dup: RedisClientType;
+      const dupFn = (client as unknown as { duplicate?: (o?: { database?: number }) => RedisClientType }).duplicate;
+      if (typeof dupFn === 'function') {
+        dup = dupFn.call(client, { database: targetDb });
+      } else if (baseUrl !== undefined) {
+        dup = createClient({ url: baseUrl, database: targetDb, socket: socketOpts }) as unknown as RedisClientType;
+      } else {
+        throw new Error(`当前 Redis 客户端不支持按库路由（db${targetDb}）`);
+      }
+      if (typeof (dup as unknown as { on?: unknown }).on === 'function') {
+        (dup as unknown as { on: (ev: string, cb: (err: unknown) => void) => void }).on('error', () => {});
+      }
+      if (typeof (dup as unknown as { connect?: unknown }).connect === 'function') {
+        await dup.connect();
+      }
+      if (closed) {
+        await dup.quit().catch(() => {});
+        throw new Error('Redis 连接已关闭：请重新连接后重试');
+      }
+      return dup;
+    })();
+    dbClients.set(targetDb, pending);
+    pending.catch(() => {
+      if (dbClients.get(targetDb) === pending) dbClients.delete(targetDb);
+    });
+    return pending;
   }
 
   function wrap(e: unknown): Error {
@@ -675,11 +727,11 @@ export async function createRedisAdapter(
 
     async close(): Promise<void> {
       closed = true;
-      const extras = [...dbClients.values()];
+      const extraPromises = [...dbClients.values()];
       dbClients.clear();
       await Promise.allSettled([
         client.quit(),
-        ...extras.map((c) => c.quit()),
+        ...extraPromises.map((p) => p.then((c) => c.quit())),
       ]);
     },
   };
@@ -689,10 +741,6 @@ export async function createRedisAdapter(
   }
 
   return adapter;
-}
-
-function sanitizeUrl(url: string): string {
-  return url.replace(/:\/\/[^@/]*@/, '://***:***@');
 }
 
 export const factory: AdapterFactory = async (conn) => createRedisAdapter(conn);

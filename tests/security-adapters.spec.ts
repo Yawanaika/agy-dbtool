@@ -391,7 +391,9 @@ describe('run_script sandbox isolation, confirmation passthrough, and session ad
       expect(ncApp.structuredContent?.ok).toBe(false);
       expect(ncApp.structuredContent?.code).toBe('NEEDS_CONFIRMATION');
       expect(typeof ncApp.structuredContent?.challengeId).toBe('string');
-      expect(ncApp.structuredContent?.statement).toBe('CREATE TABLE s_items (id INTEGER PRIMARY KEY)');
+      expect(String(ncApp.structuredContent?.statement)).toContain('CREATE TABLE s_items (id INTEGER PRIMARY KEY)');
+      expect(String(ncApp.structuredContent?.statement)).toContain(ddlScript);
+      expect(String(ncApp.structuredContent?.reason)).toContain('整个脚本');
 
       // Retry via db_execute with the returned challengeId succeeds
       const doneExec = await callTool('db_execute', {

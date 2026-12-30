@@ -448,6 +448,7 @@ export function startTransferTask(
    *  循环引用与自引用亦然）。逐条失败隔离记入失败清单，不阻断、不改变表级状态。
    *  目标端已有同名索引 / 同边外键（重复传输、目标预置结构）跳过创建。 */
   async function runStructurePass(): Promise<void> {
+    if (cancelled) return;
     if (structIdx.size === 0 && structFks.size === 0) return;
     let writer: TransferWriter;
     try {

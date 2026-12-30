@@ -21,6 +21,7 @@ import type {
   TestConnectResult,
 } from './adapters/types.js';
 import { randomBytes } from 'node:crypto';
+import { redactText } from 'agy-plugin-kit/redact';
 import { getAdapter, type ServiceAdapterFactory } from './adapters/index.js';
 import { friendlyConnectError } from './adapters/connect-feedback.js';
 import { normalizeFilterLogic, parseBrowseFilters, parseFilterLogics } from './adapters/sql-shared/filters.js';
@@ -73,6 +74,39 @@ export interface NeedConfirm {
   statement: string;
   danger: 'danger';
   reason: string;
+  database?: string;
+  paramsSummary?: string;
+}
+
+function serializeChallengeParams(params?: unknown[]): string {
+  if (!params || params.length === 0) return '[]';
+  return JSON.stringify(params, (_k, v) => (typeof v === 'bigint' ? `${v.toString()}n` : v));
+}
+
+function buildStatementChallengePayload(
+  op: 'query' | 'execute' | 'console_exec',
+  database: string | undefined,
+  statement: string,
+  params?: unknown[],
+): string {
+  return JSON.stringify({
+    op,
+    database: database ?? '',
+    statement: statement.trim(),
+    params: serializeChallengeParams(params),
+  });
+}
+
+function formatParamsSummary(params: unknown[] | undefined, extraSecrets?: readonly string[]): string | undefined {
+  if (!params || params.length === 0) return undefined;
+  let raw: string;
+  try {
+    raw = serializeChallengeParams(params);
+  } catch {
+    raw = `[${params.length} param(s)]`;
+  }
+  const redacted = redactText(raw, extraSecrets && extraSecrets.length > 0 ? extraSecrets : undefined);
+  return redacted.length > 300 ? `${redacted.slice(0, 300)}…` : redacted;
 }
 
 interface ConsoleTxSession {
@@ -139,6 +173,7 @@ const MAX_TRANSFER_TABLES = 1000;
 
 export class DbToolService {
   private readonly adapterCache = new Map<string, Promise<DatabaseAdapter>>();
+  private readonly secretsCache = new Map<string, string[]>();
   private readonly consoleSessions = new Map<string, ConsoleTxSession>();
   private readonly consoleTtlMs: number;
   private consoleSweepTimer: NodeJS.Timeout | undefined;
@@ -187,14 +222,16 @@ export class DbToolService {
 
   listConnectionsForProject(projectPath: string | undefined): Array<ConnectionMeta & { authorizedMode: AccessMode | null }> {
     const key = this.resolveGrantKey(projectPath);
+    const grantMap = key ? new Map(this.store.grants.grantsFor(key).map((g) => [g.connId, g.mode])) : null;
     return this.store.connections.list().map((c) => ({
       ...c,
-      authorizedMode: key ? (this.store.grants.check(key, c.id) ?? null) : null,
+      authorizedMode: grantMap?.get(c.id) ?? null,
     }));
   }
 
   createConnection(input: Parameters<DbToolStore['connections']['create']>[0]): ConnectionMeta {
     const meta = this.store.connections.create(input);
+    this.secretsCache.delete(input.id);
     this.audit('', input.id, 'create_connection', input.id, 'none', false, true);
     return meta;
   }
@@ -202,6 +239,7 @@ export class DbToolService {
   updateConnection(id: string, patch: Parameters<DbToolStore['connections']['update']>[1]): ConnectionMeta {
     const meta = this.store.connections.update(id, patch);
     if (!meta) throw new DbToolError('NOT_FOUND', `连接不存在: ${id}`);
+    this.secretsCache.delete(id);
     void this.dropAdapters(id);
     void this.dropConsoleSessions(id);
     this.cancelTransferTasksForConn(id);
@@ -212,6 +250,7 @@ export class DbToolService {
   removeConnection(id: string): boolean {
     const ok = this.store.connections.remove(id);
     if (!ok) throw new DbToolError('NOT_FOUND', `连接不存在: ${id}`);
+    this.secretsCache.delete(id);
     void this.dropAdapters(id);
     void this.dropConsoleSessions(id);
     this.cancelTransferTasksForConn(id);
@@ -256,6 +295,7 @@ export class DbToolService {
     fields?: Record<string, unknown>;
     ssl?: boolean;
     connId?: string;
+    clearUrl?: boolean;
   }): Promise<TestConnectResult> {
     const rc: ResolvedConnection = {
       meta: { id: input.connId ?? '(draft)', kind: input.kind, name: '(draft)' },
@@ -265,8 +305,10 @@ export class DbToolService {
     let secretsUrl: string | undefined;
     if (input.connId) {
       const sec = this.store.secrets.get(input.connId);
-      secretsUrl = sec?.url;
-      if (url === undefined && secretsUrl !== undefined) url = secretsUrl;
+      if (!input.clearUrl) {
+        secretsUrl = sec?.url;
+        if (url === undefined && secretsUrl !== undefined) url = secretsUrl;
+      }
       if (fields !== undefined && sec?.password !== undefined && fields.password === undefined) {
         fields.password = sec.password;
       }
@@ -344,6 +386,7 @@ export class DbToolService {
     const summary = this.store.connections.importBundle(
       bundle as Parameters<DbToolStore['connections']['importBundle']>[0],
     );
+    this.secretsCache.clear();
     this.audit(
       '',
       '',
@@ -379,6 +422,7 @@ export class DbToolService {
     this.store.grants.grant(key, connId, mode);
     void this.dropAdapters(connId);
     void this.dropConsoleSessions(connId);
+    if (mode === 'ro') this.cancelTransferTasksForConn(connId);
     this.audit(key, connId, 'grant', `${connId} -> ${mode}`, 'none', false, true);
   }
 
@@ -674,6 +718,7 @@ export class DbToolService {
       op: 'query',
       statement,
       params,
+      database,
       challengeId,
       maxRows,
       run: (adapter, execOpts) => adapter.query(statement, params, database, execOpts),
@@ -696,6 +741,7 @@ export class DbToolService {
       op: 'execute',
       statement: stmt,
       params,
+      database,
       challengeId,
       run: (adapter, execOpts) => adapter.execute(stmt, params, database, execOpts),
       rowsAffected: (r) => r.affectedRows,
@@ -730,20 +776,42 @@ export class DbToolService {
       throw e instanceof DbToolError ? e : this.toDriverError(e);
     });
 
+    // NeedConfirm 完全由父进程独占持有：一旦脚本内语句触发确认，立即捕获并 SIGKILL 子进程，
+    // 彻底杜绝脚本 try/catch 吞掉或伪造 NEEDS_CONFIRMATION 载荷。
+    const ac = new AbortController();
+    let capturedConfirm: NeedConfirm | null = null;
+    const captureOrUnwrap = (r: unknown): unknown => {
+      if (r && typeof r === 'object' && (r as NeedConfirm).needConfirmation === true) {
+        const nc = r as NeedConfirm;
+        if (!capturedConfirm) {
+          capturedConfirm = {
+            ...nc,
+            statement: `/* 触发确认的语句: ${nc.statement} */\n${src}`,
+            reason: `${nc.reason}（注意：确认后将授权执行整个脚本的全部语句）`,
+          };
+          ac.abort();
+        }
+        throw new DbToolError('NEEDS_CONFIRMATION', nc.reason);
+      }
+      return r;
+    };
+
     try {
       const result = await runScriptInChild({
         code: src,
+        signal: ac.signal,
         // 真正使用独立 sessionAdapter 执行脚本内的 db.query / db.execute，
         // 这样超时时 sessionAdapter.close() 可立即中断当前会话连接而非关闭闲置对象
         dbQuery: async (sql, params, database) => {
           const statement = assertNonEmpty(sql, 'sql');
-          return this.unwrapForScript(
+          return captureOrUnwrap(
             await this.runGuarded({
               projectPath: key,
               connId,
               op: 'query',
               statement,
               params,
+              database,
               preConfirmed: scriptConfirmed,
               challengePayloadOverride: scriptChallengePayload,
               adapterOverride: sessionAdapter,
@@ -754,13 +822,14 @@ export class DbToolService {
         },
         dbExecute: async (statement, params, database) => {
           const stmt = assertNonEmpty(statement, 'statement');
-          return this.unwrapForScript(
+          return captureOrUnwrap(
             await this.runGuarded({
               projectPath: key,
               connId,
               op: 'execute',
               statement: stmt,
               params,
+              database,
               preConfirmed: scriptConfirmed,
               challengePayloadOverride: scriptChallengePayload,
               adapterOverride: sessionAdapter,
@@ -776,22 +845,12 @@ export class DbToolService {
           void sessionAdapter.close().catch(() => {});
         },
       });
+      if (capturedConfirm) return capturedConfirm;
       this.audit(key, connId, 'script', auditStmt, scriptConfirmed ? 'danger' : 'none', scriptConfirmed, true);
       return result;
     } catch (e) {
-      // 结构化透传 NEEDS_CONFIRMATION（不再双层 JSON 字符串化，使 db_execute 与 DangerDialog 均可直接消费）
-      if (
-        e instanceof DbToolError &&
-        e.code === 'NEEDS_CONFIRMATION' &&
-        e.details &&
-        typeof e.details === 'object' &&
-        (e.details as NeedConfirm).needConfirmation === true
-      ) {
-        return e.details as NeedConfirm;
-      }
-      if (!(e instanceof DbToolError && e.code === 'NEEDS_CONFIRMATION')) {
-        this.audit(key, connId, 'script', auditStmt, scriptConfirmed ? 'danger' : 'none', scriptConfirmed, false, this.errText(e));
-      }
+      if (capturedConfirm) return capturedConfirm;
+      this.audit(key, connId, 'script', auditStmt, scriptConfirmed ? 'danger' : 'none', scriptConfirmed, false, this.errText(e));
       if (e instanceof DbToolError) throw e;
       throw this.toDriverError(e);
     } finally {
@@ -855,8 +914,10 @@ export class DbToolService {
     const verdict = classifyStatement(kind, stmt, 'execute');
     if (verdict.level === 'danger') {
       const scope: ChallengeScope = { connId: s.connId, projectKey: s.projectKey };
+      const bindPayload = buildStatementChallengePayload('console_exec', undefined, stmt, params);
       if (!challengeId) {
-        const { id: cid } = this.challenges.create(stmt, scope);
+        const { id: cid } = this.challenges.create(bindPayload, scope);
+        const paramsSummary = formatParamsSummary(params, this.extraSecretsFor(s.connId));
         this.audit(s.projectKey, s.connId, 'console_exec', stmt, 'danger', false, false, 'NEEDS_CONFIRMATION');
         return {
           needConfirmation: true,
@@ -864,9 +925,10 @@ export class DbToolService {
           statement: stmt,
           danger: 'danger',
           reason: verdict.reason ?? '危险操作，需要用户确认',
+          ...(paramsSummary !== undefined ? { paramsSummary } : {}),
         };
       }
-      if (!this.challenges.consume(challengeId, stmt, scope)) {
+      if (!this.challenges.consume(challengeId, bindPayload, scope)) {
         this.audit(s.projectKey, s.connId, 'console_exec', stmt, 'danger', false, false, 'INVALID_CHALLENGE');
         throw new DbToolError('INVALID_CHALLENGE', '确认凭据无效（不存在、已使用、已过期或语句已变更），请重新发起');
       }
@@ -966,6 +1028,7 @@ export class DbToolService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.secretsCache.clear();
     this.challenges.dispose();
     if (this.consoleSweepTimer) {
       clearInterval(this.consoleSweepTimer);
@@ -1451,9 +1514,14 @@ export class DbToolService {
 
   private extraSecretsFor(connId: string): string[] {
     if (!connId) return [];
+    const cached = this.secretsCache.get(connId);
+    if (cached !== undefined) return cached;
     try {
       const sec = this.store.secrets.get(connId);
-      if (!sec) return [];
+      if (!sec) {
+        this.secretsCache.set(connId, []);
+        return [];
+      }
       const out: string[] = [];
       if (typeof sec.password === 'string' && sec.password.length >= 4) out.push(sec.password);
       if (typeof sec.url === 'string' && sec.url.length >= 4) {
@@ -1468,6 +1536,7 @@ export class DbToolService {
           // ignore non-WHATWG URLs
         }
       }
+      this.secretsCache.set(connId, out);
       return out;
     } catch {
       return [];
@@ -1480,6 +1549,7 @@ export class DbToolService {
     op: 'query' | 'execute';
     statement: string;
     params?: unknown[];
+    database?: string;
     challengeId?: string;
     challengePayloadOverride?: string;
     preConfirmed?: boolean;
@@ -1512,9 +1582,11 @@ export class DbToolService {
 
     if (verdict.level === 'danger' && !args.preConfirmed) {
       const scope: ChallengeScope = { connId, projectKey: key };
-      const bindPayload = args.challengePayloadOverride ?? statement;
+      const bindPayload =
+        args.challengePayloadOverride ?? buildStatementChallengePayload(op, args.database, statement, args.params);
       if (!challengeId) {
         const { id: cid } = this.challenges.create(bindPayload, scope);
+        const paramsSummary = formatParamsSummary(args.params, this.extraSecretsFor(connId));
         this.audit(key, connId, op, statement, 'danger', false, false, 'NEEDS_CONFIRMATION');
         return {
           needConfirmation: true,
@@ -1522,6 +1594,8 @@ export class DbToolService {
           statement,
           danger: 'danger',
           reason: verdict.reason ?? '危险操作，需要用户确认',
+          ...(args.database ? { database: args.database } : {}),
+          ...(paramsSummary !== undefined ? { paramsSummary } : {}),
         };
       }
       if (!this.challenges.consume(challengeId, bindPayload, scope)) {
@@ -1563,14 +1637,6 @@ export class DbToolService {
       );
       throw this.toDriverError(e);
     }
-  }
-
-  private unwrapForScript(r: unknown): unknown {
-    if (r && typeof r === 'object' && (r as NeedConfirm).needConfirmation === true) {
-      const nc = r as NeedConfirm;
-      throw new DbToolError('NEEDS_CONFIRMATION', nc.reason, nc);
-    }
-    return r;
   }
 
   private audit(

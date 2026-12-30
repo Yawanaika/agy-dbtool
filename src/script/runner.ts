@@ -11,11 +11,14 @@ const WORKER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'wor
 export interface ScriptRunOptions {
   code: string;
   timeoutMs?: number;
+  signal?: AbortSignal;
   dbQuery: (sql: string, params?: unknown[], database?: string) => Promise<unknown>;
   dbExecute: (statement: string, params?: unknown[], database?: string) => Promise<unknown>;
   onLog?: (level: 'log' | 'error', text: string) => void;
   onTimeout?: () => void;
 }
+
+const MAX_CONCURRENT_DB_CALLS = 8;
 
 /**
  * Node 22.5–22.12 仍需 `--experimental-permission`，Node >= 22.13 或 >= 23 使用稳定标志 `--permission`。
@@ -62,7 +65,7 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
 
   const pendingDb = new Map<
     number,
-    (r: { ok: boolean; result?: unknown; error?: { code?: string; message?: string; payload?: unknown } }) => void
+    (r: { ok: boolean; result?: unknown; error?: { code?: string; message?: string } }) => void
   >();
   let settled = false;
 
@@ -80,10 +83,24 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
   };
 
   return new Promise<unknown>((resolve, reject) => {
+    const finishCleanup = (): void => {
+      clearTimeout(timer);
+      cleanupPending();
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      finishCleanup();
+      child.kill('SIGKILL');
+      reject(new DbToolError('DRIVER_ERROR', '脚本已中止'));
+    };
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      cleanupPending();
+      finishCleanup();
       child.kill('SIGKILL');
       opts.onTimeout?.();
       reject(
@@ -95,8 +112,16 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
     }, timeoutMs);
     timer.unref?.();
 
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onAbort();
+        return;
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
     child.on('message', (raw: unknown) => {
-      if (!raw || typeof raw !== 'object') return;
+      if (settled || !raw || typeof raw !== 'object') return;
       const msg = raw as {
         type?: string;
         reqId?: unknown;
@@ -106,21 +131,44 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
         text?: unknown;
         ok?: boolean;
         result?: unknown;
-        error?: { name?: string; message?: string; code?: string; payload?: unknown };
+        error?: { name?: string; message?: string; code?: string };
       };
       if (msg.type === 'db') {
         const reqId = Number(msg.reqId);
+        if (!Number.isInteger(reqId) || reqId < 0 || pendingDb.has(reqId)) {
+          safeSend({
+            type: 'dbResult',
+            reqId,
+            ok: false,
+            error: { code: 'INVALID_ARGUMENT', message: '无效或重复的 db 请求编号' },
+          });
+          return;
+        }
+        if (pendingDb.size >= MAX_CONCURRENT_DB_CALLS) {
+          safeSend({
+            type: 'dbResult',
+            reqId,
+            ok: false,
+            error: {
+              code: 'INVALID_ARGUMENT',
+              message: `脚本并发 db 调用超过上限（${MAX_CONCURRENT_DB_CALLS}），请串行或限流调用`,
+            },
+          });
+          return;
+        }
         pendingDb.set(reqId, (r) => {
           pendingDb.delete(reqId);
           safeSend({ type: 'dbResult', reqId, ...r });
         });
         void handleDbCall(String(msg.method ?? ''), Array.isArray(msg.args) ? msg.args : [])
           .then((result) => {
+            if (settled) return;
             const reply = pendingDb.get(reqId);
             pendingDb.delete(reqId);
             reply?.({ ok: true, result });
           })
           .catch((e) => {
+            if (settled) return;
             const reply = pendingDb.get(reqId);
             pendingDb.delete(reqId);
             reply?.({ ok: false, error: errorOf(e) });
@@ -133,21 +181,21 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
       }
       if (msg.type === 'done' && !settled) {
         settled = true;
-        clearTimeout(timer);
-        cleanupPending();
+        finishCleanup();
         child.kill();
         if (msg.ok) {
           resolve(msg.result);
         } else {
           const err = msg.error ?? {};
-          if (err.code === 'NEEDS_CONFIRMATION' && err.payload && typeof err.payload === 'object') {
-            const reason =
-              typeof (err.payload as { reason?: unknown }).reason === 'string'
-                ? (err.payload as { reason: string }).reason
-                : err.message ?? '危险操作，需要用户确认';
-            reject(new DbToolError('NEEDS_CONFIRMATION', reason, err.payload));
-          } else if (err.code === 'SCRIPT_TIMEOUT') {
-            reject(new DbToolError('SCRIPT_TIMEOUT', err.message ?? '脚本执行超时'));
+          // 绝不信任子进程伪造的 NEEDS_CONFIRMATION / payload（确认流完全由父进程捕获并 SIGKILL 子进程）
+          if (err.code === 'SCRIPT_TIMEOUT') {
+            opts.onTimeout?.();
+            reject(
+              new DbToolError(
+                'SCRIPT_TIMEOUT',
+                `脚本执行超时（${Math.round(timeoutMs / 1000)}s），已强制终止并关闭本次会话连接`,
+              ),
+            );
           } else if (err.code === 'READ_ONLY') {
             reject(new DbToolError('READ_ONLY', err.message ?? '该连接为只读授权，拒绝写操作'));
           } else if (err.code === 'INVALID_CHALLENGE') {
@@ -164,19 +212,17 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
     child.on('exit', (code, signal) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      cleanupPending();
+      finishCleanup();
       reject(new Error(`脚本进程异常退出（code=${code ?? 'null'}${signal ? `, signal=${signal}` : ''}）`));
     });
     child.on('error', (e) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      cleanupPending();
+      finishCleanup();
       reject(new DbToolError('DRIVER_ERROR', `脚本进程启动失败: ${e.message}`));
     });
 
-    safeSend({ type: 'run', code: opts.code });
+    safeSend({ type: 'run', code: opts.code, timeoutMs });
   });
 
   async function handleDbCall(method: string, args: unknown[]): Promise<unknown> {
@@ -192,20 +238,8 @@ export async function runScriptInChild(opts: ScriptRunOptions): Promise<unknown>
     throw new DbToolError('INVALID_ARGUMENT', `未知 db 方法: ${method}`);
   }
 
-  function errorOf(e: unknown): { code?: string; message: string; payload?: unknown } {
+  function errorOf(e: unknown): { code?: string; message: string } {
     if (e instanceof DbToolError) {
-      if (e.code === 'NEEDS_CONFIRMATION') {
-        if (e.details && typeof e.details === 'object') {
-          return { code: e.code, message: e.message, payload: e.details };
-        }
-        let payload: unknown;
-        try {
-          payload = JSON.parse(e.message);
-        } catch {
-          payload = undefined;
-        }
-        return { code: e.code, message: e.message, payload };
-      }
       return { code: e.code, message: e.message };
     }
     return { message: e instanceof Error ? e.message : String(e) };

@@ -29,7 +29,44 @@ export const SQL_READ_HEADS: ReadonlySet<string> = new Set([
   'explain',
   'help',
   'table',
+  'values',
   'pragma',
+]);
+
+/** SQLite 严格只读 PRAGMA 白名单：允许带参查询元信息（禁止 '=' 赋值） */
+const SQLITE_READ_PRAGMAS_WITH_ARG: ReadonlySet<string> = new Set([
+  'table_info',
+  'table_xinfo',
+  'index_list',
+  'index_info',
+  'index_xinfo',
+  'foreign_key_list',
+  'integrity_check',
+  'quick_check',
+]);
+
+/** SQLite 严格只读 PRAGMA 白名单：仅允许无参查询（禁止 '=' 与非空 '(val)' 赋值） */
+const SQLITE_READ_PRAGMAS_NO_ARG: ReadonlySet<string> = new Set([
+  'database_list',
+  'compile_options',
+  'encoding',
+  'journal_mode',
+  'page_size',
+  'page_count',
+  'freelist_count',
+  'user_version',
+  'schema_version',
+  'application_id',
+  'foreign_keys',
+  'synchronous',
+  'cache_size',
+  'busy_timeout',
+  'temp_store',
+  'wal_autocheckpoint',
+  'collation_list',
+  'module_list',
+  'function_list',
+  'pragma_list',
 ]);
 
 const SQL_DDL_RE =
@@ -44,9 +81,9 @@ const SQL_LOCKING_READ_RE = /\bfor\s+(?:update|no\s+key\s+update)\b/i;
 const SQL_WRITE_BODY_RE =
   /\b(insert|update|delete|merge|drop|alter|truncate|replace|create|grant|revoke|attach|detach)\b/i;
 const SQL_DANGEROUS_FUNC_RE =
-  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_ls_waldir|pg_ls_logdir|pg_ls_tmpdir|pg_stat_file|pg_file_write|pg_execute_server_program|lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|dblink|dblink_exec|dblink_connect|load_extension|load_file)\s*\(/i;
+  /\b(pg_read_file|pg_read_binary_file|pg_ls_dir|pg_ls_waldir|pg_ls_logdir|pg_ls_tmpdir|pg_stat_file|pg_file_write|pg_file_rename|pg_file_unlink|pg_execute_server_program|pg_switch_wal|pg_promote|pg_stat_reset(?:_[a-z0-9_]+)?|pg_create_restore_point|pg_create_[a-z0-9_]*replication_slot|pg_drop_replication_slot|query_to_xml(?:_[a-z0-9_]+)?|cursor_to_xml(?:_[a-z0-9_]+)?|lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|lo_create|lo_open|lo_write|lo_truncate(?:64)?|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|set_config|dblink(?:_[a-z0-9_]+)?|load_extension|load_file)\s*\(/i;
 const SQL_MUTATING_FUNC_RE =
-  /\b(lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_file_write|pg_execute_server_program|set_config|dblink|dblink_exec|dblink_connect|load_extension)\s*\(/i;
+  /\b(lo_import|lo_export|lo_from_bytea|lo_put|lo_unlink|lo_create|lo_open|lo_write|lo_truncate(?:64)?|pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_file_write|pg_file_rename|pg_file_unlink|pg_execute_server_program|pg_switch_wal|pg_promote|pg_stat_reset(?:_[a-z0-9_]+)?|pg_create_restore_point|pg_create_[a-z0-9_]*replication_slot|pg_drop_replication_slot|query_to_xml(?:_[a-z0-9_]+)?|cursor_to_xml(?:_[a-z0-9_]+)?|set_config|dblink(?:_[a-z0-9_]+)?|load_extension)\s*\(/i;
 
 const REDIS_READ_ONLY_DANGEROUS: ReadonlySet<string> = new Set(['KEYS', 'SORT_RO']);
 
@@ -92,9 +129,46 @@ export interface LexedSql {
  * - SQLite：标准 `--` / 非嵌套 `/* ... *\/`、无 `#` 行注释、无反斜杠转义、无美元引号；
  * - 跟踪括号深度并输出 `topLevelCode`，防止子查询内的 `WHERE` 绕过无 WHERE 的 DELETE/UPDATE 检测。
  */
+function decodePgUnicodeIdent(raw: string, esc: string): string {
+  const out: string[] = [];
+  let j = 0;
+  while (j < raw.length) {
+    if (raw[j] === esc) {
+      if (raw[j + 1] === esc) {
+        out.push(esc);
+        j += 2;
+        continue;
+      }
+      if (raw[j + 1] === '+' && j + 8 <= raw.length) {
+        const hex6 = raw.slice(j + 2, j + 8);
+        if (/^[0-9a-fA-F]{6}$/.test(hex6)) {
+          const cp = parseInt(hex6, 16);
+          if (cp >= 0 && cp <= 0x10ffff) {
+            out.push(String.fromCodePoint(cp));
+            j += 8;
+            continue;
+          }
+        }
+      }
+      if (j + 5 <= raw.length) {
+        const hex4 = raw.slice(j + 1, j + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex4)) {
+          out.push(String.fromCharCode(parseInt(hex4, 16)));
+          j += 5;
+          continue;
+        }
+      }
+    }
+    out.push(raw[j]!);
+    j += 1;
+  }
+  return out.join('');
+}
+
 export function lexSql(statement: string, kind: DbKind = 'mysql'): LexedSql {
   const isMysql = kind === 'mysql';
   const isPg = kind === 'postgresql';
+  const isSqlite = kind === 'sqlite';
   const len = statement.length;
   const codeOut: string[] = [];
   const topLevelOut: string[] = [];
@@ -121,19 +195,23 @@ export function lexSql(statement: string, kind: DbKind = 'mysql'): LexedSql {
       continue;
     }
 
-    // 单行注释 -- ...
-    if (ch === '-' && next === '-') {
+    // 单行注释 -- ...（MySQL 要求 -- 后为空白/控制字符或结尾，避免 --1 吞掉后续关键字；均在 \n 或 \r 终止）
+    if (
+      ch === '-' &&
+      next === '-' &&
+      (!isMysql || i + 2 >= len || /[\s\x00-\x1f]/.test(statement[i + 2]!))
+    ) {
       i += 2;
-      while (i < len && statement[i] !== '\n') i += 1;
+      while (i < len && statement[i] !== '\n' && statement[i] !== '\r') i += 1;
       pushCode(' ');
       identOut.push(' ');
       continue;
     }
 
-    // MySQL 单行注释 # ...（仅 MySQL；PostgreSQL 中 # 为运算符，SQLite 不支持）
+    // MySQL 单行注释 # ...（仅 MySQL；在 \n 或 \r 终止；PostgreSQL 中 # 为运算符，SQLite 不支持）
     if (isMysql && ch === '#') {
       i += 1;
-      while (i < len && statement[i] !== '\n') i += 1;
+      while (i < len && statement[i] !== '\n' && statement[i] !== '\r') i += 1;
       pushCode(' ');
       identOut.push(' ');
       continue;
@@ -224,6 +302,61 @@ export function lexSql(statement: string, kind: DbKind = 'mysql'): LexedSql {
       }
       pushCode(" ' ' ");
       identOut.push(" ' ' ");
+      continue;
+    }
+
+    // PostgreSQL U&"..." Unicode 标识符转义（支持 \XXXX、\+XXXXXX 与可选 UESCAPE '<ch>'）
+    if (
+      isPg &&
+      (ch === 'U' || ch === 'u') &&
+      next === '&' &&
+      i + 2 < len &&
+      statement[i + 2] === '"' &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(statement[i - 1]!))
+    ) {
+      i += 3;
+      const identBuf: string[] = [];
+      while (i < len) {
+        const c = statement[i]!;
+        if (c === '"') {
+          if (statement[i + 1] === '"') {
+            identBuf.push('"');
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        identBuf.push(c);
+        i += 1;
+      }
+      let escChar = '\\';
+      const uescMatch = /^\s*uescape\s*'([^'\s"+0-9a-fA-F])'/i.exec(statement.slice(i));
+      if (uescMatch) {
+        escChar = uescMatch[1]!;
+        i += uescMatch[0].length;
+      }
+      const decoded = decodePgUnicodeIdent(identBuf.join(''), escChar);
+      pushCode(' _q_ ');
+      identOut.push(' ', decoded, ' ');
+      continue;
+    }
+
+    // SQLite 方括号标识符 [...]（解包进 identCode 以防止 [load_extension](...) 绕过函数检测）
+    if (isSqlite && ch === '[') {
+      i += 1;
+      const identBuf: string[] = [];
+      while (i < len) {
+        const c = statement[i]!;
+        if (c === ']') {
+          i += 1;
+          break;
+        }
+        identBuf.push(c);
+        i += 1;
+      }
+      pushCode(' _id_ ');
+      identOut.push(' ', identBuf.join(''), ' ');
       continue;
     }
 
@@ -373,21 +506,41 @@ function classifySql(statement: string, op: 'query' | 'execute', kind: DbKind): 
     };
   }
 
-  // 5. SQLite PRAGMA：拦截 PRAGMA name = val 与 PRAGMA name(val)
+  // 5. SQLite PRAGMA：采用严格只读白名单（阻断 wal_checkpoint/optimize/incremental_vacuum/writable_schema 及一切赋值）
   if (head === 'pragma') {
-    const mutatingPragma = /=/.test(code) || /\(\s*[^)\s]/.test(code);
-    if (mutatingPragma) {
-      return {
-        level: 'danger',
-        mutates: true,
-        reason: '修改或带参调用 SQLite PRAGMA 可能绕过只读/安全限制，需要确认',
-      };
+    const m = /^pragma\s+(?:[a-z_][a-z0-9_]*\s*\.\s*)?([a-z_][a-z0-9_]*)\s*([\s\S]*)$/i.exec(identCode.trim());
+    const pragmaName = m?.[1]?.toLowerCase() ?? '';
+    const tail = (m?.[2] ?? '').replace(/;\s*$/, '').trim();
+    const hasAssign = /=/.test(code);
+    const hasArg = /\(\s*[^)\s]/.test(code);
+    const validWithArg =
+      SQLITE_READ_PRAGMAS_WITH_ARG.has(pragmaName) &&
+      !hasAssign &&
+      (tail === '' || /^\([^)]*\)$/.test(tail));
+    const validNoArg =
+      SQLITE_READ_PRAGMAS_NO_ARG.has(pragmaName) &&
+      !hasAssign &&
+      !hasArg &&
+      (tail === '' || /^\(\s*\)$/.test(tail));
+    if (kind === 'sqlite' && (validWithArg || validNoArg)) {
+      return { level: 'none', mutates: false };
     }
-    return { level: 'none', mutates: false };
+    return {
+      level: 'danger',
+      mutates: true,
+      reason: `非只读白名单或修改型 PRAGMA（${pragmaName || 'unknown'}）可能改变数据库/连接状态，需要确认`,
+    };
   }
 
   // 6. 读语句白名单
   if (SQL_READ_HEADS.has(head)) {
+    if (kind === 'postgresql' && /\binto\b/i.test(topLevelCode)) {
+      return {
+        level: 'danger',
+        mutates: true,
+        reason: 'PostgreSQL SELECT ... INTO 会创建新表并写入数据，需要确认',
+      };
+    }
     if (SQL_LOCKING_READ_RE.test(code)) {
       return { level: 'danger', mutates: true, reason: '读语句包含写锁（FOR UPDATE），可能阻塞并发，需要确认' };
     }
@@ -460,7 +613,7 @@ function classifyRedis(statement: string, op: 'query' | 'execute'): GuardVerdict
   if (op === 'query') {
     return { level: 'danger', mutates: true, reason: `只读通道（query）出现未识别的 Redis 命令（${head}），需要确认` };
   }
-  return { level: 'warning', mutates: true, reason: `未识别的 Redis 命令（${head}），请确认后执行` };
+  return { level: 'danger', mutates: true, reason: `未识别的 Redis 命令（${head}），按危险命令处理，需要确认` };
 }
 
 function classifyMongo(statement: string, op: 'query' | 'execute'): GuardVerdict {
@@ -491,7 +644,7 @@ function classifyMongo(statement: string, op: 'query' | 'execute'): GuardVerdict
   if (op === 'query') {
     return { level: 'danger', mutates: true, reason: `只读通道（query）出现未识别的 MongoDB 操作（${head}），需要确认` };
   }
-  return { level: 'warning', mutates: true, reason: `未识别的 MongoDB 操作（${head}），请确认后执行` };
+  return { level: 'danger', mutates: true, reason: `未识别的 MongoDB 操作（${head}），按危险操作处理，需要确认` };
 }
 
 export interface Challenge {

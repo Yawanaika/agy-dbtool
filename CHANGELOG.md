@@ -2,6 +2,19 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.3] - 2026-12-30
+
+### Security
+- **SQL Lexer, Dialect Guard & PG Extended Read-Only Mode**: Terminated `--` and MySQL `#` comments on bare `\r` as well as `\n`; required whitespace/control/EOL after MySQL `--` comments so `--1` cannot hide trailing `INTO OUTFILE`/`LOAD_FILE`/`FOR UPDATE`; enabled PostgreSQL `queryMode: 'extended'` for `query()`, `readOnly`, and single-statement `execute()` calls and wrapped PG `ro` execution in explicit `BEGIN TRANSACTION READ ONLY ... ROLLBACK`; detected PG `SELECT ... INTO`, `U&"..."` Unicode-escaped identifiers, SQLite `[...]` bracket functions, and expanded PG dangerous/mutating functions (`query_to_xml*`, `cursor_to_xml*`, `dblink*`, `lo_*`, `pg_file_*`, `pg_switch_wal`, `pg_promote`, `pg_stat_reset*`, replication slots); replaced SQLite `PRAGMA` negation with a strict read-only allowlist; added `VALUES` to `SQL_READ_HEADS`; made unrecognized Redis/MongoDB commands in `execute` fail-closed (`danger`).
+- **Hardened `run_script` VM Sandbox & Parent-Owned Confirmations**: Replaced string-interpolated IIFE and host-realm `await` in `worker.cjs` with sandbox-captured `AsyncFunction` compilation, in-sandbox promise settlement via pre-captured intrinsics, primitive-only completion callbacks, and honored `timeoutMs`; capped concurrent in-flight `pendingDb` IPC requests (max 8); tracked `NeedConfirm` exclusively in the parent process (killing the child immediately on trigger) and disclosed both the full script source and triggered statement.
+- **MongoDB Filter, Challenge Binding & Scoping**: Blocked `$`-prefixed / `.$` column names and enforced `assertNoWhere` in MongoDB `browseFilterDoc` / `filterRows` / `countRows`; bound `{ op, database, statement, params }` canonically into confirmation challenges (surfacing `database` and redacted `paramsSummary` in `NeedConfirm`); routed `open_db_console`'s `project_path` through `resolveModelProjectPath`; cancelled running transfers when downgrading a connection grant to `ro`.
+
+### Fixed & Changed
+- **Shared Core (`agy-plugin-kit` ^1.2.5)**: Upgraded `agy-plugin-kit` to `^1.2.5` and adopted shared `APP_MIME_TYPE`, `APP_ONLY_META`, `readPackageVersion`, `createAppOk`, and `createAppErr` helpers from `agy-plugin-kit/mcp`.
+- **Adapters, Pools & Transfer**: Shared `resolveRedisSocketOptions` across main adapter and transfer to honor `conn.ssl` on `redis://` URLs and `sslRejectUnauthorized`; fixed Redis `clientFor(db)` async race connection leaks; destroyed dirty PostgreSQL pool clients on `RESET`/`ROLLBACK` errors and set default pool `statement_timeout`; added MySQL `execute()` timeout; preserved `sslRejectUnauthorized` and redacted `?password=***` query params in `ConnectionStore`; rejected trailing backslashes in `safeDefaultExpr`, isolated PG `COMMENT ON` errors, and short-circuited cancelled `runStructurePass()`.
+- **Performance & MCP App UI**: Cached `extraSecretsFor(connId)` with mutation invalidation and batch-loaded grants in `listConnectionsForProject`; forwarded `clearUrl` in `test_draft`; fixed `ConsolePanel` `classifyClientOp` (CTE writes, `FOR UPDATE`, `EXPLAIN ANALYZE` writes, multi-statement writes, Redis `KEYS`/`SORT_RO`) and `connId` reconciliation, `BrowsePanel` Refresh reset & filter error state, `TransferPanel` connection-switch resets / polling cancellation / debounced config saves, and `App.tsx` startup error reporting.
+- **Tests**: Added `tests/security-hardening.spec.ts` (72 tests total).
+
 ## [1.2.2] - 2026-12-29
 
 ### Changed

@@ -32,6 +32,12 @@ export const DangerDialog: React.FC<Props> = ({ locale, payload, busy, onCancel,
         >
           {payload.reason}
         </div>
+        {(payload.database || payload.paramsSummary) && (
+          <div className="muted mono" style={{ fontSize: 11, display: 'flex', flexDirection: 'column', gap: 2 }}>
+            {payload.database && <div>database: {payload.database}</div>}
+            {payload.paramsSummary && <div>params: {payload.paramsSummary}</div>}
+          </div>
+        )}
         <pre
           className="mono"
           style={{

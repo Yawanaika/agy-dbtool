@@ -10,7 +10,7 @@ export default defineConfig({
   root: path.resolve(__dirname, 'src/app'),
   plugins: [react(), viteSingleFile()],
   define: {
-    __APP_VERSION__: JSON.stringify(pkg.version ?? '1.1.0'),
+    __APP_VERSION__: JSON.stringify(pkg.version ?? '1.2.3'),
   },
   resolve: {
     dedupe: ['@modelcontextprotocol/ext-apps', '@modelcontextprotocol/sdk', 'zod'],

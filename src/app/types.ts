@@ -122,6 +122,8 @@ export interface NeedConfirmPayload {
   statement: string;
   danger: 'danger';
   reason: string;
+  database?: string;
+  paramsSummary?: string;
 }
 
 export interface BrowseFilterRow {

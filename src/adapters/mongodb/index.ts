@@ -15,6 +15,7 @@ import * as mongodb from 'mongodb';
 import type { Db, IndexDescription, MongoClient } from 'mongodb';
 import { validPort } from '../sql-shared/common.js';
 import { parseBrowseFilters, type BrowseFilter } from '../sql-shared/filters.js';
+import { redactUrl } from '../../store/connections.js';
 import type {
   AccessMode,
   AdapterFactory,
@@ -129,6 +130,9 @@ function parseNumCandidate(raw: string | undefined): number | undefined {
 export function browseFilterDoc(conds: BrowseFilter[], logic: 'and' | 'or', logics?: Array<'and' | 'or'>): Record<string, unknown> {
   const parts = conds.map((f): Record<string, unknown> => {
     const col = f.column;
+    if (col.startsWith('$') || col.includes('.$')) {
+      throw new Error(`MongoDB 筛选字段名非法（禁止以 $ 开头或含 .$）: ${JSON.stringify(col)}`);
+    }
     // 锚点（^/$）在转义之后拼接：escapeMongoRegex 会字面化 ^/$，先拼锚点会被当字面字符
     const rex = (escaped: string): Record<string, unknown> => ({ $regex: escaped, $options: 'i' });
     const cmp = (mongoOp: '$lt' | '$lte' | '$gt' | '$gte'): Record<string, unknown> => {
@@ -294,7 +298,7 @@ export async function createMongoAdapter(
       await client.connect();
     } catch (e) {
       throw new Error(
-        `MongoDB 连接失败（${sanitizeUri(uri)}）：${e instanceof Error ? e.message : String(e)}`,
+        `MongoDB 连接失败（${redactUrl(uri)}）：${e instanceof Error ? e.message : String(e)}`,
       );
     }
   }
@@ -410,17 +414,11 @@ export async function createMongoAdapter(
             return docsToResult(docs, truncated);
           }
           case 'aggregate': {
-            let stages: unknown[];
-            if (Array.isArray(cmd.aggregate)) {
-              stages = cmd.aggregate;
-            } else if (Array.isArray(cmd.pipeline)) {
-              stages = cmd.pipeline;
-            } else {
+            const name = collOf(cmd, 'aggregate');
+            if (!Array.isArray(cmd.pipeline)) {
               throw new Error('MongoDB aggregate 需要阶段数组：{"aggregate":"coll","pipeline":[{"$match":{}}]}');
             }
-            const name = typeof cmd.aggregate === 'string' ? cmd.aggregate : undefined;
-            if (name === undefined) throw new Error('MongoDB aggregate 需要集合名：{"aggregate":"coll","pipeline":[...]}');
-            const revivedStages = reviveEjson(stages) as object[];
+            const revivedStages = reviveEjson(cmd.pipeline) as object[];
             const fetched = await targetDb.collection(name).aggregate(revivedStages, timeOpt).limit(rowCap + 1).toArray();
             const truncated = fetched.length > rowCap;
             const docs = truncated ? fetched.slice(0, rowCap) : fetched;
@@ -691,7 +689,9 @@ export async function createMongoAdapter(
         if (filters != null) {
           const conds = parseBrowseFilters(filters);
           if (conds.length === 0) return 0;
-          return await dbOf(database).collection(name).countDocuments(browseFilterDoc(conds, logic ?? 'and', logics));
+          const filter = browseFilterDoc(conds, logic ?? 'and', logics);
+          assertNoWhere(filter);
+          return await dbOf(database).collection(name).countDocuments(filter);
         }
         const filter = await searchFilter(name, database, search);
         if (filter === null) return 0; // 空集合无字段可搜
@@ -721,6 +721,7 @@ export async function createMongoAdapter(
         const conds = parseBrowseFilters(filters);
         if (conds.length === 0) return { columns: [], rows: [], rowCount: 0 };
         const filter = browseFilterDoc(conds, logic, logics);
+        assertNoWhere(filter);
         const docs = await dbOf(database).collection(table).find(filter).sort({ _id: 1 }).skip(skip).limit(n).toArray();
         return docsToResult(docs, false);
       } catch (e) {
@@ -820,10 +821,6 @@ function defaultDbName(fields: Record<string, unknown> | undefined): string {
   return typeof fields?.database === 'string' && fields.database !== '' ? fields.database : 'test';
 }
 
-function sanitizeUri(uri: string): string {
-  return uri.replace(/:\/\/[^@/]*@/, '://***:***@');
-}
-
 export const factory: AdapterFactory = async (conn) => createMongoAdapter(conn);
 
 /** 数据传输读写端用的原始通道：client + 目标库句柄 + mongodb 模块（BSON 类判别/构造用） */
@@ -840,7 +837,7 @@ export async function openMongoRaw(conn: ResolvedConnection): Promise<MongoRaw> 
     await client.connect();
   } catch (e) {
     throw new Error(
-      `MongoDB 连接失败（${sanitizeUri(uri)}）：${e instanceof Error ? e.message : String(e)}`,
+      `MongoDB 连接失败（${redactUrl(uri)}）：${e instanceof Error ? e.message : String(e)}`,
     );
   }
   const dbName =

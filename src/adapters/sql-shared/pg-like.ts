@@ -29,7 +29,7 @@ import {
 } from './common.js';
 import { buildFilterWhereSql, parseBrowseFilters, pgLikeDialect } from './filters.js';
 import { conciseServerInfo } from '../connect-feedback.js';
-import { sqlHead } from '../../guard/index.js';
+import { lexSql, sqlHead } from '../../guard/index.js';
 
 /** ro 模式下 query 允许的读语句首词白名单 */
 const PG_RO_READ_HEADS: ReadonlySet<string> = new Set([
@@ -153,6 +153,7 @@ function poolConfig(conn: ResolvedConnection, overrideUrl?: string, max = 10): R
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
     query_timeout: DEFAULT_SQL_QUERY_TIMEOUT_MS,
+    statement_timeout: DEFAULT_SQL_QUERY_TIMEOUT_MS,
   };
   const effectiveUrl = overrideUrl ?? conn.url;
   if (conn.url) {
@@ -490,16 +491,20 @@ export async function createPgLikeAdapter(
     target: { query(text: string, values?: unknown[]): Promise<PgLikeResult> },
     sql: string,
     params: unknown[],
-    arrayMode: boolean,
+    opts?: { arrayMode?: boolean; extended?: boolean },
   ): Promise<PgLikeResult> {
-    if (arrayMode) {
-      return (
-        target.query as unknown as (cfg: {
-          text: string;
-          values?: unknown[];
-          rowMode: 'array';
-        }) => Promise<PgLikeResult>
-      )({ text: sql, values: params, rowMode: 'array' });
+    const arrayMode = opts?.arrayMode === true;
+    const extended = opts?.extended === true;
+    if (arrayMode || extended) {
+      const cfg: {
+        text: string;
+        values?: unknown[];
+        rowMode?: 'array';
+        queryMode?: 'extended';
+      } = { text: sql, values: params };
+      if (arrayMode) cfg.rowMode = 'array';
+      if (extended) cfg.queryMode = 'extended';
+      return (target.query as unknown as (c: typeof cfg) => Promise<PgLikeResult>)(cfg);
     }
     return target.query(sql, params);
   }
@@ -509,11 +514,12 @@ export async function createPgLikeAdapter(
     sql: string,
     params: unknown[] | undefined,
     database: string | undefined,
-    opts?: { arrayMode?: boolean; timeoutMs?: number },
+    opts?: { arrayMode?: boolean; timeoutMs?: number; extended?: boolean },
   ): Promise<PgLikeResult> {
     assertOpen();
     const bindParams = params ?? [];
     const arrayMode = opts?.arrayMode === true;
+    const extended = readOnly || opts?.extended === true;
     const timeoutMs =
       typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
         ? Math.floor(opts.timeoutMs)
@@ -527,7 +533,7 @@ export async function createPgLikeAdapter(
           throw new Error('事务进行中不支持跨库/跨模式路由，请先提交或回滚事务');
         }
       }
-      return execClientQuery(txClient, sql, bindParams, arrayMode);
+      return execClientQuery(txClient, sql, bindParams, { arrayMode, extended });
     }
 
     let dbName: string | null = null;
@@ -545,19 +551,26 @@ export async function createPgLikeAdapter(
     const targetPool = poolFor(dbName);
     const needClient = readOnly || schemaName !== null || timeoutMs !== undefined;
     if (!needClient) {
-      return execClientQuery(targetPool, sql, bindParams, arrayMode);
+      return execClientQuery(targetPool, sql, bindParams, { arrayMode, extended });
     }
 
     const client = await targetPool.connect();
     let releaseErr: Error | undefined;
+    let inRoTx = false;
     let setSearchPath = false;
     let setTimeoutOk = false;
+    const recordReleaseErr = (err: unknown): void => {
+      if (!releaseErr) {
+        releaseErr = err instanceof Error ? err : new Error(String(err));
+      }
+    };
     try {
       if (readOnly) {
         try {
-          await client.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY');
+          await execClientQuery(client, 'BEGIN TRANSACTION READ ONLY', [], { extended: true });
+          inRoTx = true;
         } catch (err) {
-          releaseErr = err instanceof Error ? err : new Error(String(err));
+          recordReleaseErr(err);
           throw releaseErr;
         }
       }
@@ -569,11 +582,14 @@ export async function createPgLikeAdapter(
         await client.query(`SET statement_timeout = ${timeoutMs}`);
         setTimeoutOk = true;
       }
-      return await execClientQuery(client, sql, bindParams, arrayMode);
+      return await execClientQuery(client, sql, bindParams, { arrayMode, extended });
     } finally {
+      if (inRoTx) {
+        await execClientQuery(client, 'ROLLBACK', [], { extended: true }).catch(recordReleaseErr);
+      }
       if (!releaseErr) {
-        if (setTimeoutOk) await client.query('RESET statement_timeout').catch(() => {});
-        if (setSearchPath) await client.query('RESET search_path').catch(() => {});
+        if (setTimeoutOk) await client.query('RESET statement_timeout').catch(recordReleaseErr);
+        if (setSearchPath) await client.query('RESET search_path').catch(recordReleaseErr);
       }
       client.release(releaseErr);
     }
@@ -668,6 +684,7 @@ export async function createPgLikeAdapter(
         }
         const res = await runTargeted(sql, params, database, {
           arrayMode: true,
+          extended: true,
           timeoutMs: queryOpts?.timeoutMs,
         });
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
@@ -680,7 +697,10 @@ export async function createPgLikeAdapter(
         if (readOnly) {
           throw new Error('只读(ro)模式下拒绝写操作(execute)');
         }
+        const allowMultiStatement =
+          execOpts?.confirmed === true && lexSql(statement, 'postgresql').hasMultiStatement;
         const res = await runTargeted(statement, params, database, {
+          extended: !allowMultiStatement,
           timeoutMs: execOpts?.timeoutMs,
         });
         const n = res.rowCount;

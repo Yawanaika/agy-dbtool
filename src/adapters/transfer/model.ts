@@ -157,13 +157,13 @@ export interface TransferWriter {
   close(): Promise<void>;
 }
 
-/** 源库 DEFAULT 表达式白名单：纯数字/单引号字符串/NULL/CURRENT_TIMESTAMP 才内联进
- *  目标 DDL（default 文本来自源库系统表，白名单防意外表达式注入），其余丢弃。 */
+/** 源库 DEFAULT 表达式白名单：纯数字/不含反斜杠的单引号字符串/NULL/CURRENT_TIMESTAMP 才内联进
+ *  目标 DDL（default 文本来自源库系统表，白名单防意外表达式注入及 MySQL 反斜杠逃逸），其余丢弃。 */
 export function safeDefaultExpr(raw: string): string | null {
   const s = raw.trim();
   if (/^NULL$/i.test(s) || /^CURRENT_TIMESTAMP$/i.test(s)) return s.toUpperCase();
   if (/^-?\d+(\.\d+)?$/.test(s)) return s;
-  if (/^'([^']|'')*'$/.test(s)) return s;
+  if (/^'([^'\\]|'')*'$/.test(s)) return s;
   return null;
 }
 

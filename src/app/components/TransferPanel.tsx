@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { t } from '../i18n';
@@ -64,6 +64,23 @@ export const TransferPanel: React.FC<Props> = ({
   const [history, setHistory] = useState<TransferLogEntry[]>([]);
   const [logs, setLogs] = useState<TransferLogEntry[]>([]);
 
+  const mountedRef = useRef(true);
+  const projectPathRef = useRef(projectPath);
+  projectPathRef.current = projectPath;
+  const statusSeqRef = useRef(0);
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -75,10 +92,28 @@ export const TransferPanel: React.FC<Props> = ({
     };
   }, [projectPath]);
 
-  const updateCfg = (patch: Partial<TransferConfig>) => {
+  const updateCfg = (patch: Partial<TransferConfig>, debounceMs = 0) => {
     setCfg((prev) => {
       const next = { ...prev, ...patch };
-      void bridge.callTool('app_transfer', { op: 'config_set', projectPath, payload: next as unknown as Record<string, unknown> });
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      const persist = () => {
+        void bridge.callTool('app_transfer', {
+          op: 'config_set',
+          projectPath: projectPathRef.current,
+          payload: next as unknown as Record<string, unknown>,
+        });
+      };
+      if (debounceMs > 0) {
+        saveTimerRef.current = setTimeout(() => {
+          saveTimerRef.current = null;
+          if (mountedRef.current) persist();
+        }, debounceMs);
+      } else {
+        persist();
+      }
       return next;
     });
   };
@@ -211,26 +246,46 @@ export const TransferPanel: React.FC<Props> = ({
     };
   }, [cfg.sourceConnId, srcConnObj?.kind, sourceDb, sourceSchema, projectPath]);
 
-  const refreshStatus = async () => {
+  const refreshStatus = useCallback(async () => {
+    const reqProject = projectPath;
+    const seq = ++statusSeqRef.current;
     const [liveRes, histRes, logRes] = await Promise.all([
-      bridge.callTool<Array<{ taskId: string; snapshot: TransferSnapshot }>>('app_transfer', { op: 'live', projectPath }),
-      bridge.callTool<TransferLogEntry[]>('app_transfer', { op: 'history', projectPath, limit: 50 }),
-      bridge.callTool<TransferLogEntry[]>('app_transfer', { op: 'logs', projectPath, limit: 200 }),
+      bridge.callTool<Array<{ taskId: string; snapshot: TransferSnapshot }>>('app_transfer', {
+        op: 'live',
+        projectPath: reqProject,
+      }),
+      bridge.callTool<TransferLogEntry[]>('app_transfer', {
+        op: 'history',
+        projectPath: reqProject,
+        limit: 50,
+      }),
+      bridge.callTool<TransferLogEntry[]>('app_transfer', {
+        op: 'logs',
+        projectPath: reqProject,
+        limit: 200,
+      }),
     ]);
+    if (!mountedRef.current || projectPathRef.current !== reqProject || statusSeqRef.current !== seq) return;
     if (liveRes.ok && liveRes.data) setLiveTasks(liveRes.data);
     if (histRes.ok && histRes.data) setHistory(histRes.data);
     if (logRes.ok && logRes.data) setLogs(logRes.data);
-  };
-
-  useEffect(() => {
-    void refreshStatus();
   }, [projectPath]);
 
   useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  useEffect(() => {
     if (liveTasks.length === 0) return;
-    const timer = setInterval(() => void refreshStatus(), 1000);
-    return () => clearInterval(timer);
-  }, [liveTasks.length, projectPath]);
+    let active = true;
+    const timer = setInterval(() => {
+      if (active) void refreshStatus();
+    }, 1000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [liveTasks.length, refreshStatus]);
 
   const startTransfer = async (challengeId?: string) => {
     if (!cfg.sourceConnId || !cfg.targetConnId || selectedTables.size === 0) {
@@ -309,7 +364,15 @@ export const TransferPanel: React.FC<Props> = ({
             <select
               className="select"
               value={cfg.sourceConnId}
-              onChange={(e) => updateCfg({ sourceConnId: e.target.value })}
+              onChange={(e) => {
+                setSourceDb('');
+                setSourceSchema('');
+                setSourceDbs([]);
+                setSourceSchemas([]);
+                setSourceTables([]);
+                setSelectedTables(new Set());
+                updateCfg({ sourceConnId: e.target.value });
+              }}
             >
               <option value="">-- select --</option>
               {readableConns.map((c) => (
@@ -319,7 +382,17 @@ export const TransferPanel: React.FC<Props> = ({
               ))}
             </select>
             {sourceDbs.length > 0 && (
-              <select className="select mono" value={sourceDb} onChange={(e) => setSourceDb(e.target.value)}>
+              <select
+                className="select mono"
+                value={sourceDb}
+                onChange={(e) => {
+                  setSourceDb(e.target.value);
+                  setSourceSchema('');
+                  setSourceSchemas([]);
+                  setSourceTables([]);
+                  setSelectedTables(new Set());
+                }}
+              >
                 {sourceDbs.map((d) => (
                   <option key={d} value={d}>
                     {d}
@@ -348,7 +421,13 @@ export const TransferPanel: React.FC<Props> = ({
             <select
               className="select"
               value={cfg.targetConnId}
-              onChange={(e) => updateCfg({ targetConnId: e.target.value })}
+              onChange={(e) => {
+                setTargetDb('');
+                setTargetSchema('');
+                setTargetDbs([]);
+                setTargetSchemas([]);
+                updateCfg({ targetConnId: e.target.value });
+              }}
             >
               <option value="">-- select rw --</option>
               {writableConns.map((c) => (
@@ -358,7 +437,15 @@ export const TransferPanel: React.FC<Props> = ({
               ))}
             </select>
             {targetDbs.length > 0 && (
-              <select className="select mono" value={targetDb} onChange={(e) => setTargetDb(e.target.value)}>
+              <select
+                className="select mono"
+                value={targetDb}
+                onChange={(e) => {
+                  setTargetDb(e.target.value);
+                  setTargetSchema('');
+                  setTargetSchemas([]);
+                }}
+              >
                 {targetDbs.map((d) => (
                   <option key={d} value={d}>
                     {d}
@@ -412,7 +499,7 @@ export const TransferPanel: React.FC<Props> = ({
                 style={{ width: '100%' }}
                 type="number"
                 value={cfg.batchSize}
-                onChange={(e) => updateCfg({ batchSize: Number(e.target.value) || 1000 })}
+                onChange={(e) => updateCfg({ batchSize: Number(e.target.value) || 1000 }, 400)}
               />
             </div>
             <div>
@@ -422,7 +509,7 @@ export const TransferPanel: React.FC<Props> = ({
                 style={{ width: '100%' }}
                 type="number"
                 value={cfg.tableConcurrency}
-                onChange={(e) => updateCfg({ tableConcurrency: Number(e.target.value) || 4 })}
+                onChange={(e) => updateCfg({ tableConcurrency: Number(e.target.value) || 4 }, 400)}
               />
             </div>
             <div>
@@ -432,7 +519,7 @@ export const TransferPanel: React.FC<Props> = ({
                 style={{ width: '100%' }}
                 type="number"
                 value={cfg.shardConcurrency}
-                onChange={(e) => updateCfg({ shardConcurrency: Number(e.target.value) || 4 })}
+                onChange={(e) => updateCfg({ shardConcurrency: Number(e.target.value) || 4 }, 400)}
               />
             </div>
           </div>

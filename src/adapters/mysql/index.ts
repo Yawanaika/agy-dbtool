@@ -322,18 +322,19 @@ export async function createMysqlAdapter(
         return toQueryResult(rows as RowDataPacket[], fields, maxRows);
       }),
 
-    execute: (statement, params, database) =>
+    execute: (statement, params, database, execOpts?: QueryExecOptions) =>
       humanize('mysql 执行失败', async (): Promise<ExecResult> => {
         assertOpen();
         if (readOnly) {
           throw new Error('只读(ro)模式下拒绝写操作(execute)');
         }
         const target = targetFor(database);
+        const timeout = execOpts?.timeoutMs ?? DEFAULT_SQL_QUERY_TIMEOUT_MS;
         // 无参数时走文本协议 query()，避免 CREATE/ALTER/DROP 等 DDL 触发 ER_UNSUPPORTED_PS
         const hasParams = Array.isArray(params) && params.length > 0;
         const [result] = hasParams
-          ? await target.execute(statement, params as never[])
-          : await target.query(statement);
+          ? await target.execute({ sql: statement, timeout }, params as never[])
+          : await target.query({ sql: statement, timeout });
         const header = (Array.isArray(result) ? result[0] : result) as
           | ResultSetHeader
           | undefined;

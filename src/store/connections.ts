@@ -54,6 +54,46 @@ interface ConnectionsFile {
 
 const AUTHORITY_RE = /^((?:jdbc:)?[a-z][a-z0-9+.-]*:\/\/)([^/?#]*)/i;
 const SENSITIVE_QS_RE = /([?&](?:password|passwd|pwd|pass|secret|token|access_token|api_key)=)([^&#]*)/gi;
+const HAS_REDACTED_QS_RE = /[?&](?:password|passwd|pwd|pass|secret|token|access_token|api_key)=\*\*\*(?=[&#]|$)/i;
+const REDACTED_QS_RE = /([?&](password|passwd|pwd|pass|secret|token|access_token|api_key)=)\*\*\*(?=[&#]|$)/gi;
+
+function extractSensitiveQueryParams(url: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const hashIdx = url.indexOf('#');
+  const head = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  if (!head.includes('?')) return out;
+  const re = new RegExp(SENSITIVE_QS_RE.source, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(head)) !== null) {
+    const key = m[1]!.slice(1, -1).toLowerCase();
+    out.set(key, m[2] ?? '');
+  }
+  return out;
+}
+
+function restoreRedactedQueryParams(url: string, secretsUrl?: string): string {
+  const hashIdx = url.indexOf('#');
+  const head = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const tail = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  if (!head.includes('?') || !HAS_REDACTED_QS_RE.test(head)) return url;
+  if (secretsUrl === undefined) {
+    throw new Error('URL 查询参数含脱敏占位（***）且无已存真实 URL 可回退，请重新输入完整 URL');
+  }
+  const saved = extractSensitiveQueryParams(secretsUrl);
+  let missing = false;
+  const restored = head.replace(REDACTED_QS_RE, (_full, prefix: string, rawKey: string) => {
+    const val = saved.get(rawKey.toLowerCase());
+    if (val === undefined) {
+      missing = true;
+      return `${prefix}***`;
+    }
+    return `${prefix}${val}`;
+  });
+  if (missing) {
+    throw new Error('连接 URL 查询参数含脱敏占位（***）且无法与已存凭据合并，请重新输入完整 URL');
+  }
+  return restored + tail;
+}
 
 function redactQueryPasswords(url: string): string {
   const hashIdx = url.indexOf('#');
@@ -152,6 +192,10 @@ export function mergeUrlCredentials(opts: {
     if (!merged) {
       throw new Error('连接 URL 含脱敏占位（***）且无法与已存凭据合并，请重新输入完整 URL');
     }
+  }
+
+  if (url !== undefined) {
+    url = restoreRedactedQueryParams(url, secretsUrl);
   }
 
   if (urlUser === undefined && urlPassword === undefined) return url;
@@ -305,7 +349,9 @@ export class ConnectionStore {
       const tlsOpt =
         typeof patch.fields?.sslRejectUnauthorized === 'boolean'
           ? patch.fields.sslRejectUnauthorized
-          : undefined;
+          : patch.fields === undefined && typeof rec.fields?.sslRejectUnauthorized === 'boolean'
+            ? rec.fields.sslRejectUnauthorized
+            : undefined;
       if (tlsOpt !== undefined) {
         rec.fields = { sslRejectUnauthorized: tlsOpt };
       } else {
