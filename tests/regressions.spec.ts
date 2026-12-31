@@ -17,6 +17,8 @@ import {
   type PgLikePool,
 } from '../src/adapters/sql-shared/pg-like.js';
 import { createMysqlAdapter, type MysqlDriver } from '../src/adapters/mysql/index.js';
+import { isStaleSocketError } from '../src/adapters/sql-shared/common.js';
+import { friendlyConnectError } from '../src/adapters/connect-feedback.js';
 import { createSqliteAdapter, resolveFile } from '../src/adapters/sqlite/index.js';
 import { createRedisAdapter } from '../src/adapters/redis/index.js';
 import { buildUri, createMongoAdapter, normalizeMongoCell } from '../src/adapters/mongodb/index.js';
@@ -1094,5 +1096,237 @@ describe('6. Transfer engine & kind adapters data-integrity fixes', () => {
     expect(events[0]?.type).toBe('start');
     expect(events.some((e) => e.type === 'table' && e.status === 'failed' && e.table === 'missing_tbl')).toBe(true);
     expect(events[events.length - 1]?.type).toBe('finish');
+  });
+
+  it('detects stale socket errors accurately without retrying connect/query-timeout errors', () => {
+    const mkErr = (message: string, code?: string, syscall?: string) =>
+      Object.assign(new Error(message), { ...(code ? { code } : {}), ...(syscall ? { syscall } : {}) });
+
+    expect(isStaleSocketError(mkErr('read EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'read'))).toBe(true);
+    expect(isStaleSocketError(mkErr('write EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'write'))).toBe(true);
+    expect(isStaleSocketError(new Error('read EADDRNOTAVAIL'))).toBe(true);
+    expect(isStaleSocketError(mkErr('read ECONNRESET', 'ECONNRESET', 'read'))).toBe(true);
+    expect(isStaleSocketError(mkErr('write EPIPE', 'EPIPE', 'write'))).toBe(true);
+    expect(isStaleSocketError(mkErr('read ETIMEDOUT', 'ETIMEDOUT', 'read'))).toBe(true);
+    expect(isStaleSocketError(mkErr('Connection lost: The server closed the connection.', 'PROTOCOL_CONNECTION_LOST'))).toBe(true);
+    expect(isStaleSocketError(new Error('Connection terminated unexpectedly'))).toBe(true);
+    expect(isStaleSocketError(new Error("Can't add new command when connection is in closed state"))).toBe(true);
+
+    // Must NOT treat connect errors, SQL query timeouts, or SQL errors as stale pooled sockets
+    expect(isStaleSocketError(mkErr('connect EADDRNOTAVAIL 127.0.0.1:3306', 'EADDRNOTAVAIL', 'connect'))).toBe(false);
+    expect(isStaleSocketError(mkErr('connect ETIMEDOUT', 'ETIMEDOUT', 'connect'))).toBe(false);
+    expect(isStaleSocketError(mkErr('connect ECONNREFUSED 127.0.0.1:3306', 'ECONNREFUSED', 'connect'))).toBe(false);
+    expect(isStaleSocketError(mkErr('Query inactivity timeout', 'PROTOCOL_SEQUENCE_TIMEOUT'))).toBe(false);
+    expect(isStaleSocketError(new Error('Unknown column foo in where clause'))).toBe(false);
+
+    expect(friendlyConnectError('mysql', new Error('read EADDRNOTAVAIL'))).toMatch(/EADDRNOTAVAIL/);
+  });
+
+  it('MySQL: activates idle reaper + keepalive, recovers filterRows & concurrent reads from read EADDRNOTAVAIL, and never retries writes/tx/connect errors', async () => {
+    const createdOpts: Array<Record<string, unknown>> = [];
+    let poolSeq = 0;
+    let endedPools = 0;
+
+    const mkSocketErr = (msg: string, code: string, syscall: string) =>
+      Object.assign(new Error(msg), { code, syscall });
+
+    const mockDriver: MysqlDriver = {
+      createPool: (opts) => {
+        const id = ++poolSeq;
+        createdOpts.push(opts as unknown as Record<string, unknown>);
+        let ended = false;
+        let queryAttempt = 0;
+        return {
+          on: vi.fn(),
+          getConnection: async () => ({
+            beginTransaction: async () => {},
+            query: async () => {
+              throw mkSocketErr('read EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'read');
+            },
+            execute: async () => [{ affectedRows: 1 }],
+            commit: async () => {},
+            rollback: async () => {},
+            release: () => {},
+          }),
+          query: async (sqlOrOpts: unknown) => {
+            const sql = typeof sqlOrOpts === 'string' ? sqlOrOpts : String((sqlOrOpts as { sql?: string }).sql ?? '');
+            queryAttempt += 1;
+            if (id === 1) {
+              // First pool simulates dead idle sockets after macOS sleep / network switch
+              if (ended) throw new Error('Pool is closed.');
+              throw mkSocketErr('read EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'read');
+            }
+            if (id === 2 && sql.includes('FROM `app`.`connect_fail`')) {
+              throw mkSocketErr('connect EADDRNOTAVAIL 127.0.0.1:3306', 'EADDRNOTAVAIL', 'connect');
+            }
+            if (id === 2 && sql.includes('DELETE FROM')) {
+              throw mkSocketErr('read EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'read');
+            }
+            if (sql.includes('information_schema.COLUMNS')) {
+              return [
+                [
+                  {
+                    COLUMN_NAME: 'id',
+                    COLUMN_TYPE: 'int',
+                    IS_NULLABLE: 'NO',
+                    COLUMN_KEY: 'PRI',
+                    COLUMN_DEFAULT: null,
+                    COLUMN_COMMENT: '',
+                  },
+                ],
+                [{ name: 'COLUMN_NAME' }],
+              ];
+            }
+            return [[{ id: 42, attempt: queryAttempt, poolId: id }], [{ name: 'id' }, { name: 'attempt' }, { name: 'poolId' }]];
+          },
+          execute: async () => {
+            throw mkSocketErr('read EADDRNOTAVAIL', 'EADDRNOTAVAIL', 'read');
+          },
+          end: async () => {
+            if (!ended) {
+              ended = true;
+              endedPools += 1;
+            }
+          },
+        } as unknown as ReturnType<MysqlDriver['createPool']>;
+      },
+    };
+
+    const adapter = await createMysqlAdapter(
+      { meta: { id: 'my-stale', kind: 'mysql' }, fields: { host: '127.0.0.1', database: 'app' } },
+      { mode: 'rw', driver: mockDriver },
+    );
+
+    // 1. Pool config activates mysql2 idle cleaner (maxIdle < connectionLimit) and active keepalive
+    expect(Number(createdOpts[0]?.maxIdle)).toBeLessThan(Number(createdOpts[0]?.connectionLimit));
+    expect(createdOpts[0]?.idleTimeout).toBe(30000);
+    expect(createdOpts[0]?.enableKeepAlive).toBe(true);
+    expect(createdOpts[0]?.keepAliveInitialDelay).toBe(10000);
+
+    // 2. Concurrent describeTable + filterRows on stale pool #1 replace pool ONCE and both succeed on pool #2
+    const [cols, filtered] = await Promise.all([
+      adapter.describeTable('users'),
+      adapter.filterRows!('users', [{ column: 'id', op: 'eq', value: '42' }], 'and', 20),
+    ]);
+    expect(cols.map((c) => c.name)).toEqual(['id']);
+    expect(filtered.rows[0]?.[0]).toBe(42);
+    expect(poolSeq).toBe(2);
+    expect(endedPools).toBe(1);
+
+    // 3. connect EADDRNOTAVAIL does NOT trigger pool replacement or retry
+    await expect(
+      adapter.filterRows!('connect_fail', [{ column: 'id', op: 'eq', value: '1' }], 'and', 20),
+    ).rejects.toThrow(/connect EADDRNOTAVAIL/);
+    expect(poolSeq).toBe(2);
+
+    // 4. execute() (write) NEVER auto-retries on read EADDRNOTAVAIL
+    await expect(adapter.execute('DELETE FROM users WHERE id = 1')).rejects.toThrow(/read EADDRNOTAVAIL/);
+    expect(poolSeq).toBe(2);
+
+    // 5. Active transaction NEVER auto-retries query() on read EADDRNOTAVAIL
+    await adapter.tx.begin();
+    await expect(adapter.query('SELECT 1')).rejects.toThrow(/read EADDRNOTAVAIL/);
+    expect(poolSeq).toBe(2);
+    await adapter.tx.rollback();
+    await adapter.close();
+  });
+
+  it('PostgreSQL: sets keepAlive and recovers filterRows from read EADDRNOTAVAIL; DbToolService evicts adapter on EADDRNOTAVAIL', async () => {
+    const seenCfgs: Array<Record<string, unknown>> = [];
+    let pgPoolSeq = 0;
+    let pgEnded = 0;
+    const pgDriver: PgLikeDriver = {
+      Pool: class MockPool {
+        private readonly id: number;
+        constructor(cfg: Record<string, unknown>) {
+          this.id = ++pgPoolSeq;
+          seenCfgs.push(cfg);
+        }
+        on() {}
+        async query() {
+          if (this.id === 1) {
+            throw Object.assign(new Error('read EADDRNOTAVAIL'), { code: 'EADDRNOTAVAIL', syscall: 'read' });
+          }
+          return { rows: [{ id: 7 }], fields: [{ name: 'id' }], rowCount: 1 };
+        }
+        async connect() {
+          return { query: async () => ({ rows: [], fields: [], rowCount: 0 }), release: () => {} };
+        }
+        async end() {
+          pgEnded += 1;
+        }
+      } as unknown as PgLikeDriver['Pool'],
+    };
+
+    const pgAdapter = await createPgLikeAdapter(
+      'postgresql',
+      pgDriver,
+      { meta: { id: 'pg-stale', kind: 'postgresql' }, fields: { host: '127.0.0.1', database: 'app' } },
+      { mode: 'rw' },
+    );
+    expect(seenCfgs[0]?.keepAlive).toBe(true);
+    expect(seenCfgs[0]?.keepAliveInitialDelayMillis).toBe(10000);
+    const pgRes = await pgAdapter.filterRows!('users', [{ column: 'id', op: 'eq', value: '7' }], 'and', 20);
+    expect(pgRes.rows).toEqual([[7]]);
+    expect(pgPoolSeq).toBe(2);
+    expect(pgEnded).toBe(1);
+    await pgAdapter.close();
+
+    // DbToolService.maybeEvictAdapter evicts cached adapter on read EADDRNOTAVAIL
+    const dir = makeTempDir();
+    const store = new DbToolStore(dir);
+    let factoryCalls = 0;
+    let failOnce = true;
+    const service = new DbToolService(store, {
+      consoleTx: { sweepIntervalMs: 0 },
+      adapterResolver: async () => async (conn) => {
+        factoryCalls += 1;
+        const adapter: DatabaseAdapter = {
+          kind: conn.meta.kind,
+          connId: conn.meta.id,
+          testConnect: async () => ({ ok: true }),
+          query: async () => ({ columns: ['id'], rows: [[1]], rowCount: 1 }),
+          execute: async () => ({ message: 'ok' }),
+          listDatabases: async () => ['app'],
+          listTables: async () => [],
+          describeTable: async () => [],
+          previewRows: async () => ({ columns: ['id'], rows: [[1]], rowCount: 1 }),
+          filterRows: async () => {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error('mysql 字段筛选: read EADDRNOTAVAIL');
+            }
+            return { columns: ['id'], rows: [[99]], rowCount: 1 };
+          },
+          close: async () => {},
+        };
+        return adapter;
+      },
+    });
+    try {
+      service.createConnection({
+        id: 'my-evict',
+        kind: 'mysql',
+        fields: { host: '127.0.0.1', user: 'root', database: 'app' },
+      });
+      service.grant('/proj/evict', 'my-evict', 'ro');
+
+      await expect(
+        service.previewFilters('/proj/evict', 'my-evict', 'users', [{ column: 'id', op: 'eq', value: '99' }], 'and', 20),
+      ).rejects.toThrow(/EADDRNOTAVAIL/);
+
+      const recovered = await service.previewFilters(
+        '/proj/evict',
+        'my-evict',
+        'users',
+        [{ column: 'id', op: 'eq', value: '99' }],
+        'and',
+        20,
+      );
+      expect(recovered.rows).toEqual([[99]]);
+      expect(factoryCalls).toBe(2);
+    } finally {
+      await service.dispose();
+    }
   });
 });

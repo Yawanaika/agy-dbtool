@@ -34,7 +34,13 @@ export function friendlyConnectError(kind: DbKind, err: unknown): string | null 
   if (/ECONNRESET/.test(raw)) {
     return '连接被重置：网络中断或服务端主动断开（ECONNRESET）';
   }
-  if (/EHOSTUNREACH|ENETUNREACH/.test(raw)) {
+  if (/EADDRNOTAVAIL/.test(raw)) {
+    return '本地网络地址不可用：常见于休眠唤醒、切网、VPN 重连或本机临时端口耗尽导致连接失效，请确认网络后重试（EADDRNOTAVAIL）';
+  }
+  if (/ECONNABORTED|ENETRESET/.test(raw)) {
+    return '连接被中断：网络波动或休眠导致套接字断开，请重试（ECONNABORTED）';
+  }
+  if (/EHOSTUNREACH|ENETUNREACH|ENETDOWN/.test(raw)) {
     return '网络不可达：请检查本机网络与防火墙（EHOSTUNREACH）';
   }
 

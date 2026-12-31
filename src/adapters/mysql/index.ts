@@ -32,6 +32,7 @@ import {
   DEFAULT_SQL_QUERY_TIMEOUT_MS,
   escapeLikePattern,
   humanize,
+  isStaleSocketError,
   normalizeCell,
   quoteIdent,
   validPort,
@@ -86,11 +87,14 @@ function connOptions(conn: ResolvedConnection): mysql.PoolOptions {
   const base: mysql.PoolOptions = {
     waitForConnections: true,
     connectionLimit: 10,
-    maxIdle: 10,
-    idleTimeout: 60000,
+    // mysql2 仅在 maxIdle < connectionLimit 时才启动 _removeIdleTimeoutConnections()；
+    // 此前 maxIdle=10 等于 connectionLimit 导致 idleTimeout 形同虚设，休眠/切网后的失效套接字长期滞留池中。
+    maxIdle: 4,
+    idleTimeout: 30000,
     queueLimit: 0,
     enableKeepAlive: true,
-    keepAliveInitialDelay: 0,
+    // 0 会退回 OS 默认（macOS 为 2 小时），显式 10s 探测以及早清理半开/失效连接。
+    keepAliveInitialDelay: 10000,
     multipleStatements: false,
     dateStrings: true,
     supportBigNumbers: true,
@@ -148,7 +152,7 @@ export async function createMysqlAdapter(
 ): Promise<DatabaseAdapter & { tx: TxHandle }> {
   const baseOpts = connOptions(conn);
   const Driver: MysqlDriver = opts?.driver ?? (mysql as unknown as MysqlDriver);
-  const pool = Driver.createPool(baseOpts);
+  let pool = Driver.createPool(baseOpts);
   const readOnly = opts?.mode === 'ro';
 
   // 跨库（Navicat 式）：按库名缓存独立池。mysql2 官方多库方案即多池管理。
@@ -212,6 +216,58 @@ export async function createMysqlAdapter(
     return poolFor(db);
   };
 
+  /** 只读探测当前池引用（不触发建池，用于识别并发读请求已被兄弟请求替换的旧池） */
+  const peekPool = (database?: string): Pool | undefined => {
+    if (database == null) return pool;
+    const db = assertIdent(database, '库名');
+    return db === mainDb ? pool : dbPools.get(db);
+  };
+
+  /** 整池替换失效连接池（若已被并发请求替换则直接复用新池），防止池中多条失效连接连续触发 read EADDRNOTAVAIL 等错误 */
+  const replacePool = (database: string | undefined, stale: Pool): Pool => {
+    assertOpen();
+    const db = database == null ? mainDb : assertIdent(database, '库名');
+    if (db === mainDb) {
+      if (pool === stale) {
+        const next = Driver.createPool(baseOpts);
+        attachReadOnly(next);
+        pool = next;
+        void stale.end().catch(() => {});
+      }
+      return pool;
+    }
+    if (dbPools.get(db) === stale) {
+      const next = Driver.createPool({ ...baseOpts, database: db });
+      attachReadOnly(next);
+      dbPools.delete(db);
+      dbPools.set(db, next);
+      void stale.end().catch(() => {});
+      return next;
+    }
+    return poolFor(db);
+  };
+
+  /** 幂等读操作：遇失效池连接时整池替换并透明重试一次；活跃事务内绝不替换池或重试。 */
+  const runRead = async <T>(
+    database: string | undefined,
+    fn: (p: Pool) => Promise<T>,
+  ): Promise<T> => {
+    assertOpen();
+    const target = targetFor(database);
+    try {
+      return await fn(target);
+    } catch (e) {
+      if (txConn || closed) throw e;
+      const replaced = peekPool(database) !== target;
+      const stale = isStaleSocketError(e);
+      const closedBySwap =
+        replaced && /Pool is closed|Called end on pool/i.test(e instanceof Error ? e.message : String(e));
+      if (!stale && !closedBySwap) throw e;
+      const fresh = replacePool(database, target);
+      return await fn(fresh);
+    }
+  };
+
   function toQueryResult(rows: RowDataPacket[], fields: FieldPacket[], maxRows?: number): QueryResult {
     const columns = fields.map((f) => String(f.name));
     const truncated = maxRows !== undefined && maxRows > 0 && rows.length > maxRows;
@@ -237,7 +293,7 @@ export async function createMysqlAdapter(
 
   /** 列名清单（内容搜索谓词用）：`SELECT * … WHERE 1=0` 借 fields 元数据一次往返 */
   async function columnNames(target: string): Promise<string[]> {
-    const [, fields] = await pool.query(`SELECT * FROM ${target} WHERE 1=0`);
+    const [, fields] = await runRead(undefined, (p) => p.query(`SELECT * FROM ${target} WHERE 1=0`));
     return (fields ?? []).map((f) => String(f.name));
   }
 
@@ -299,7 +355,7 @@ export async function createMysqlAdapter(
 
     testConnect: () =>
       humanize('mysql 连接测试', async () => {
-        const [rows] = await pool.query<RowDataPacket[]>('SELECT VERSION() AS v');
+        const [rows] = await runRead(undefined, (p) => p.query<RowDataPacket[]>('SELECT VERSION() AS v'));
         return { ok: true, serverInfo: `MySQL ${String(rows[0]?.v ?? '')}` };
       }),
 
@@ -314,9 +370,11 @@ export async function createMysqlAdapter(
         }
         // 跨库请求路由到该库自己的池（白名单校验在前，拒绝发生在建池之前；
         // 缺省判断用 != null：空串等非法值必须进 assertIdent 被拒，不能落回主池）
-        const target = targetFor(database);
         const timeout = queryOpts?.timeoutMs ?? DEFAULT_SQL_QUERY_TIMEOUT_MS;
-        const [rows, fields] = await target.query({ sql, timeout }, params ?? []);
+        const canRetry = !txConn && MYSQL_RO_READ_HEADS.has(head);
+        const [rows, fields] = canRetry
+          ? await runRead(database, (p) => p.query({ sql, timeout }, params ?? []))
+          : await targetFor(database).query({ sql, timeout }, params ?? []);
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
         return toQueryResult(rows as RowDataPacket[], fields, maxRows);
@@ -350,8 +408,10 @@ export async function createMysqlAdapter(
 
     listDatabases: () =>
       humanize('mysql 列出数据库', async () => {
-        const [rows] = await pool.query<RowDataPacket[]>(
-          'SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME',
+        const [rows] = await runRead(undefined, (p) =>
+          p.query<RowDataPacket[]>(
+            'SELECT SCHEMA_NAME FROM information_schema.SCHEMATA ORDER BY SCHEMA_NAME',
+          ),
         );
         return rows.map((r) => String(r.SCHEMA_NAME));
       }),
@@ -359,10 +419,12 @@ export async function createMysqlAdapter(
     listTables: (database) =>
       humanize('mysql 列出表', async () => {
         const db = database ? assertIdent(database, '库名') : defaultDb();
-        const [rows] = await pool.query<RowDataPacket[]>(
-          `SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES
+        const [rows] = await runRead(undefined, (p) =>
+          p.query<RowDataPacket[]>(
+            `SELECT TABLE_NAME, TABLE_TYPE, TABLE_COMMENT FROM information_schema.TABLES
            WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME`,
-          [db],
+            [db],
+          ),
         );
         return rows.map((r): TableInfo => {
           const rawType = String(r.TABLE_TYPE);
@@ -381,14 +443,16 @@ export async function createMysqlAdapter(
         // 以 | 为 LIKE 转义符（避开反斜杠在 SQL 字面量/NO_BACKSLASH_ESCAPES 模式下的歧义）
         const esc = keyword.replace(/[\\%_|]/g, (m) => `|${m}`);
         const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 100)));
-        const [rows] = await pool.query<RowDataPacket[]>(
-          `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_COMMENT
+        const [rows] = await runRead(undefined, (p) =>
+          p.query<RowDataPacket[]>(
+            `SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_COMMENT
            FROM information_schema.TABLES
            WHERE TABLE_NAME LIKE CONCAT('%', ?, '%') ESCAPE '|'
              ${database ? 'AND TABLE_SCHEMA = ?' : "AND TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys')"}
            ORDER BY TABLE_SCHEMA, TABLE_NAME
            LIMIT ${cap}`,
-          database ? [esc, database] : [esc],
+            database ? [esc, database] : [esc],
+          ),
         );
         return rows.map((r): TableSearchHit => {
           const rawType = String(r.TABLE_TYPE);
@@ -406,11 +470,13 @@ export async function createMysqlAdapter(
       humanize('mysql 查看表结构', async () => {
         const db = database ? assertIdent(database, '库名') : defaultDb();
         const tbl = assertIdent(table, '表名');
-        const [rows] = await pool.query<RowDataPacket[]>(
-          `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT
+        const [rows] = await runRead(undefined, (p) =>
+          p.query<RowDataPacket[]>(
+            `SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, COLUMN_COMMENT
            FROM information_schema.COLUMNS
            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION`,
-          [db, tbl],
+            [db, tbl],
+          ),
         );
         if (rows.length === 0) throw new Error(`表不存在: ${db}.${tbl}`);
         return rows.map((r): ColumnInfo => {
@@ -433,9 +499,8 @@ export async function createMysqlAdapter(
         const tbl = quoteIdent(assertIdent(table, '表名'), '`');
         const lim = clampLimit(limit);
         const off = clampOffset(offset);
-        const [rows, fields] = await pool.query(
-          `SELECT * FROM ${db}.${tbl} LIMIT ? OFFSET ?`,
-          [lim, off],
+        const [rows, fields] = await runRead(undefined, (p) =>
+          p.query(`SELECT * FROM ${db}.${tbl} LIMIT ? OFFSET ?`, [lim, off]),
         );
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
         return toQueryResult(rows as RowDataPacket[], fields);
@@ -460,7 +525,9 @@ export async function createMysqlAdapter(
           where = ' WHERE ' + likeWhere(cols);
           params = cols.map(() => likePattern(search));
         }
-        const [rows] = await pool.query(`SELECT COUNT(*) AS n FROM ${db}.${tbl}${where}`, params);
+        const [rows] = await runRead(undefined, (p) =>
+          p.query(`SELECT COUNT(*) AS n FROM ${db}.${tbl}${where}`, params),
+        );
         const r = (rows as RowDataPacket[])[0];
         return r ? Number(r.n) : 0;
       }),
@@ -473,9 +540,11 @@ export async function createMysqlAdapter(
         const off = clampOffset(offset);
         const cols = await columnNames(`${db}.${tbl}`);
         if (cols.length === 0) return { columns: [], rows: [], rowCount: 0 };
-        const [rows, fields] = await pool.query(
-          `SELECT * FROM ${db}.${tbl} WHERE ${likeWhere(cols)} LIMIT ? OFFSET ?`,
-          [...cols.map(() => likePattern(keyword)), lim, off],
+        const [rows, fields] = await runRead(undefined, (p) =>
+          p.query(
+            `SELECT * FROM ${db}.${tbl} WHERE ${likeWhere(cols)} LIMIT ? OFFSET ?`,
+            [...cols.map(() => likePattern(keyword)), lim, off],
+          ),
         );
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
         return toQueryResult(rows as RowDataPacket[], fields);
@@ -490,9 +559,11 @@ export async function createMysqlAdapter(
         const conds = parseBrowseFilters(filters);
         if (conds.length === 0) return { columns: [], rows: [], rowCount: 0 };
         const { where, params } = buildFilterWhereSql(conds, logic, filterDialect, logics);
-        const [rows, fields] = await pool.query(
-          `SELECT * FROM ${db}.${tbl} WHERE ${where} LIMIT ? OFFSET ?`,
-          [...params, lim, off],
+        const [rows, fields] = await runRead(undefined, (p) =>
+          p.query(
+            `SELECT * FROM ${db}.${tbl} WHERE ${where} LIMIT ? OFFSET ?`,
+            [...params, lim, off],
+          ),
         );
         if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
         return toQueryResult(rows as RowDataPacket[], fields);

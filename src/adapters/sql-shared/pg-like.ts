@@ -23,6 +23,7 @@ import {
   DEFAULT_SQL_QUERY_TIMEOUT_MS,
   escapeLikePattern,
   humanize,
+  isStaleSocketError,
   normalizeCell,
   quoteIdent,
   validPort,
@@ -154,6 +155,8 @@ function poolConfig(conn: ResolvedConnection, overrideUrl?: string, max = 10): R
     connectionTimeoutMillis: 5000,
     query_timeout: DEFAULT_SQL_QUERY_TIMEOUT_MS,
     statement_timeout: DEFAULT_SQL_QUERY_TIMEOUT_MS,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
   };
   const effectiveUrl = overrideUrl ?? conn.url;
   if (conn.url) {
@@ -347,7 +350,7 @@ export async function createPgLikeAdapter(
   opts?: { mode?: AccessMode },
 ): Promise<DatabaseAdapter & { tx: TxHandle }> {
   const { cfg, url: finalUrl } = await pgLikePoolCfg(kind, Driver, conn, 10);
-  const pool = new Driver.Pool(cfg);
+  let pool = new Driver.Pool(cfg);
   const readOnly = opts?.mode === 'ro';
   // 所有池（主池 + 跨库池）统一挂 error 监听兜底；
   // 不在 'connect' 回调里异步调用 c.release(err) 以免与池/调用方并发二次 release 破坏池状态。
@@ -364,10 +367,6 @@ export async function createPgLikeAdapter(
   let closed = false;
   const assertOpen = (): void => {
     if (closed) throw new Error(`${kind} 连接已关闭：请重新连接后重试`);
-  };
-  const run = (sql: string, params?: unknown[]): Promise<PgLikeResult> => {
-    assertOpen();
-    return txClient ? txClient.query(sql, params) : pool.query(sql, params);
   };
 
   // 跨库浏览（Navicat 行为）：树列出服务器上所有库，展开非连接库时用同一凭据开指向该库的池。
@@ -406,6 +405,57 @@ export async function createPgLikeAdapter(
     return created;
   };
 
+  const peekPool = (db: string | null): PgLikePool | undefined =>
+    !db || db === mainDb() ? pool : dbPools.get(db);
+
+  const replacePool = (db: string | null, stale: PgLikePool): PgLikePool => {
+    assertOpen();
+    if (!db || db === mainDb()) {
+      if (pool === stale) {
+        const next = new Driver.Pool(cfg);
+        setupPool(next);
+        pool = next;
+        void stale.end().catch(() => {});
+      }
+      return pool;
+    }
+    if (dbPools.get(db) === stale) {
+      const next = new Driver.Pool(pgCfgWithDatabase(cfg, db));
+      setupPool(next);
+      dbPools.delete(db);
+      dbPools.set(db, next);
+      void stale.end().catch(() => {});
+      return next;
+    }
+    return poolFor(db);
+  };
+
+  const runPoolRead = async <T>(
+    db: string | null,
+    fn: (p: PgLikePool) => Promise<T>,
+  ): Promise<T> => {
+    assertOpen();
+    if (txClient && (!db || db === mainDb())) {
+      return fn(txClient as unknown as PgLikePool);
+    }
+    const target = poolFor(db);
+    try {
+      return await fn(target);
+    } catch (e) {
+      if (txClient || closed) throw e;
+      const replaced = peekPool(db) !== target;
+      const stale = isStaleSocketError(e);
+      const closedBySwap =
+        replaced &&
+        /Pool is closed|Called end on pool|Cannot use a pool after calling end/i.test(
+          e instanceof Error ? e.message : String(e),
+        );
+      if (!stale && !closedBySwap) throw e;
+      const fresh = replacePool(db, target);
+      return await fn(fresh);
+    }
+  };
+
   const defaultSchema = (): string => {
     const f = conn.fields;
     return f && typeof f.schema === 'string' && f.schema ? f.schema : 'public';
@@ -416,26 +466,28 @@ export async function createPgLikeAdapter(
    * 当前账号连不上的库按「无权限直接隐藏」原则不列出。
    */
   const listDbNames = async (): Promise<string[]> => {
-    const res = await pool.query(
-      `SELECT datname FROM pg_database
+    const res = await runPoolRead(null, (p) =>
+      p.query(
+        `SELECT datname FROM pg_database
        WHERE datistemplate = false AND datallowconn = true
          AND pg_catalog.has_database_privilege(current_user, datname, 'CONNECT')
        ORDER BY datname`,
+      ),
     );
     return res.rows.map((r) => String(r.datname));
   };
 
   /** 单库内搜表：schema 给定精确限定，否则该库全部用户 schema（排除 information_schema 与 pg_* 系） */
   const searchOneDb = async (
-    p: PgLikePool,
     dbName: string,
     pattern: string,
     cap: number,
     schema: string | null,
   ): Promise<TableSearchHit[]> => {
     const params = schema ? [pattern, schema] : [pattern];
-    const res = await p.query(
-      `SELECT t.table_schema, t.table_name, t.table_type,
+    const res = await runPoolRead(dbName, (p) =>
+      p.query(
+        `SELECT t.table_schema, t.table_name, t.table_type,
               obj_description(c.oid, 'pg_class') AS table_comment
        FROM information_schema.tables t
        LEFT JOIN pg_catalog.pg_class c
@@ -446,7 +498,8 @@ export async function createPgLikeAdapter(
          ${schema ? 'AND t.table_schema = $2' : ''}
        ORDER BY t.table_schema, t.table_name
        LIMIT ${cap}`,
-      params,
+        params,
+      ),
     );
     return res.rows.map((r): TableSearchHit => {
       const rawType = String(r.table_type);
@@ -514,7 +567,7 @@ export async function createPgLikeAdapter(
     sql: string,
     params: unknown[] | undefined,
     database: string | undefined,
-    opts?: { arrayMode?: boolean; timeoutMs?: number; extended?: boolean },
+    opts?: { arrayMode?: boolean; timeoutMs?: number; extended?: boolean; retryStale?: boolean },
   ): Promise<PgLikeResult> {
     assertOpen();
     const bindParams = params ?? [];
@@ -548,51 +601,53 @@ export async function createPgLikeAdapter(
       }
     }
 
-    const targetPool = poolFor(dbName);
     const needClient = readOnly || schemaName !== null || timeoutMs !== undefined;
-    if (!needClient) {
-      return execClientQuery(targetPool, sql, bindParams, { arrayMode, extended });
-    }
-
-    const client = await targetPool.connect();
-    let releaseErr: Error | undefined;
-    let inRoTx = false;
-    let setSearchPath = false;
-    let setTimeoutOk = false;
-    const recordReleaseErr = (err: unknown): void => {
-      if (!releaseErr) {
-        releaseErr = err instanceof Error ? err : new Error(String(err));
+    const execOnPool = async (targetPool: PgLikePool): Promise<PgLikeResult> => {
+      if (!needClient) {
+        return execClientQuery(targetPool, sql, bindParams, { arrayMode, extended });
+      }
+      const client = await targetPool.connect();
+      let releaseErr: Error | undefined;
+      let inRoTx = false;
+      let setSearchPath = false;
+      let setTimeoutOk = false;
+      const recordReleaseErr = (err: unknown): void => {
+        if (!releaseErr) {
+          releaseErr = err instanceof Error ? err : new Error(String(err));
+        }
+      };
+      try {
+        if (readOnly) {
+          try {
+            await execClientQuery(client, 'BEGIN TRANSACTION READ ONLY', [], { extended: true });
+            inRoTx = true;
+          } catch (err) {
+            recordReleaseErr(err);
+            throw releaseErr;
+          }
+        }
+        if (schemaName !== null) {
+          await client.query(`SET search_path TO ${quoteIdent(schemaName)}, public`);
+          setSearchPath = true;
+        }
+        if (timeoutMs !== undefined) {
+          await client.query(`SET statement_timeout = ${timeoutMs}`);
+          setTimeoutOk = true;
+        }
+        return await execClientQuery(client, sql, bindParams, { arrayMode, extended });
+      } finally {
+        if (inRoTx) {
+          await execClientQuery(client, 'ROLLBACK', [], { extended: true }).catch(recordReleaseErr);
+        }
+        if (!releaseErr) {
+          if (setTimeoutOk) await client.query('RESET statement_timeout').catch(recordReleaseErr);
+          if (setSearchPath) await client.query('RESET search_path').catch(recordReleaseErr);
+        }
+        client.release(releaseErr);
       }
     };
-    try {
-      if (readOnly) {
-        try {
-          await execClientQuery(client, 'BEGIN TRANSACTION READ ONLY', [], { extended: true });
-          inRoTx = true;
-        } catch (err) {
-          recordReleaseErr(err);
-          throw releaseErr;
-        }
-      }
-      if (schemaName !== null) {
-        await client.query(`SET search_path TO ${quoteIdent(schemaName)}, public`);
-        setSearchPath = true;
-      }
-      if (timeoutMs !== undefined) {
-        await client.query(`SET statement_timeout = ${timeoutMs}`);
-        setTimeoutOk = true;
-      }
-      return await execClientQuery(client, sql, bindParams, { arrayMode, extended });
-    } finally {
-      if (inRoTx) {
-        await execClientQuery(client, 'ROLLBACK', [], { extended: true }).catch(recordReleaseErr);
-      }
-      if (!releaseErr) {
-        if (setTimeoutOk) await client.query('RESET statement_timeout').catch(recordReleaseErr);
-        if (setSearchPath) await client.query('RESET search_path').catch(recordReleaseErr);
-      }
-      client.release(releaseErr);
-    }
+
+    return opts?.retryStale ? runPoolRead(dbName, execOnPool) : execOnPool(poolFor(dbName));
   }
 
   /** 内容搜索谓词（countRows/searchRows 共用）：全部列逐个 ILIKE 含绑定模式。
@@ -605,9 +660,7 @@ export async function createPgLikeAdapter(
     tbl: string,
   ): Promise<{ where: string | null; params: string[] }> {
     const target = `${quoteIdent(schema)}.${quoteIdent(tbl)}`;
-    const probe = db
-      ? await poolFor(db).query(`SELECT * FROM ${target} LIMIT 0`)
-      : await run(`SELECT * FROM ${target} LIMIT 0`);
+    const probe = await runPoolRead(db, (p) => p.query(`SELECT * FROM ${target} LIMIT 0`));
     const cols = (probe.fields ?? []).map((f) => f.name);
     if (cols.length === 0) return { where: null, params: [] };
     const params = cols.map(() => '%' + escapeLikePattern(keyword) + '%');
@@ -665,7 +718,7 @@ export async function createPgLikeAdapter(
     testConnect: () =>
       humanize(`${kind} 连接测试`, async () => {
         assertOpen();
-        const res = await pool.query('SELECT version() AS v');
+        const res = await runPoolRead(null, (p) => p.query('SELECT version() AS v'));
         const v = res.rows[0]?.v;
         // version() 是完整编译信息（110+ 字符），一键测试提示里只展示「产品 + 短版本」
         return { ok: true, serverInfo: v == null ? kind : conciseServerInfo(kind, String(v)) };
@@ -674,18 +727,17 @@ export async function createPgLikeAdapter(
     query: (sql, params, database, queryOpts?: QueryExecOptions) =>
       humanize(`${kind} 查询失败`, async () => {
         assertOpen();
-        if (readOnly) {
-          const head = sqlHead(sql, 'postgresql');
-          if (!PG_RO_READ_HEADS.has(head)) {
-            throw new Error(
-              '只读(ro)模式下 query 仅允许读语句（select/with/show/explain/table/values），写操作或状态变更请使用可写连接',
-            );
-          }
+        const head = sqlHead(sql, 'postgresql');
+        if (readOnly && !PG_RO_READ_HEADS.has(head)) {
+          throw new Error(
+            '只读(ro)模式下 query 仅允许读语句（select/with/show/explain/table/values），写操作或状态变更请使用可写连接',
+          );
         }
         const res = await runTargeted(sql, params, database, {
           arrayMode: true,
           extended: true,
           timeoutMs: queryOpts?.timeoutMs,
+          retryStale: !txClient && PG_RO_READ_HEADS.has(head),
         });
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
         return toQueryResult(res, maxRows);
@@ -717,9 +769,10 @@ export async function createPgLikeAdapter(
     // 权限过滤：当前账号对模式有 USAGE 且至少能 SELECT 一张关系才列出。
     listSchemas: (database) =>
       humanize(`${kind} 列出模式`, async () => {
-        const p = poolFor(database ? assertIdent(database, '数据库') : null);
-        const res = await p.query(
-          `SELECT n.nspname FROM pg_catalog.pg_namespace n
+        const db = database ? assertIdent(database, '数据库') : null;
+        const res = await runPoolRead(db, (p) =>
+          p.query(
+            `SELECT n.nspname FROM pg_catalog.pg_namespace n
            WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'
              AND pg_catalog.has_schema_privilege(current_user, n.oid, 'USAGE')
              AND EXISTS (
@@ -728,6 +781,7 @@ export async function createPgLikeAdapter(
                  AND pg_catalog.has_table_privilege(current_user, c.oid, 'SELECT')
              )
            ORDER BY n.nspname`,
+          ),
         );
         return res.rows.map((r) => String(r.nspname));
       }),
@@ -736,14 +790,16 @@ export async function createPgLikeAdapter(
     listTables: (database) =>
       humanize(`${kind} 列出表`, async () => {
         const { db, schema } = parseBrowseTarget(database, 'schema');
-        const res = await poolFor(db).query(
-          `SELECT t.table_name, t.table_type, obj_description(c.oid, 'pg_class') AS table_comment
+        const res = await runPoolRead(db, (p) =>
+          p.query(
+            `SELECT t.table_name, t.table_type, obj_description(c.oid, 'pg_class') AS table_comment
            FROM information_schema.tables t
            LEFT JOIN pg_catalog.pg_class c
              ON c.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = t.table_schema)
             AND c.relname = t.table_name
            WHERE t.table_schema = $1 ORDER BY t.table_name`,
-          [schema],
+            [schema],
+          ),
         );
         return res.rows.map((r) => {
           const rawType = String(r.table_type);
@@ -767,7 +823,7 @@ export async function createPgLikeAdapter(
           const dot = database.indexOf('.');
           const dbName = assertIdent(dot >= 0 ? database.slice(0, dot) : database, '数据库');
           const schema = dot >= 0 ? assertIdent(database.slice(dot + 1), 'schema') : null;
-          return searchOneDb(poolFor(dbName), dbName, pattern, cap, schema);
+          return searchOneDb(dbName, pattern, cap, schema);
         }
         const dbNames = await listDbNames();
         const hits: TableSearchHit[] = [];
@@ -775,7 +831,7 @@ export async function createPgLikeAdapter(
           const batch = await Promise.all(
             dbNames.slice(i, i + 8).map(async (dbName) => {
               try {
-                return await searchOneDb(poolFor(dbName), dbName, pattern, cap, null);
+                return await searchOneDb(dbName, pattern, cap, null);
               } catch {
                 return []; // 个别库不可连接（权限/模板库）不拖垮整体搜索
               }
@@ -790,23 +846,25 @@ export async function createPgLikeAdapter(
       humanize(`${kind} 查看表结构`, async () => {
         const { db, schema } = parseBrowseTarget(database, 'schema');
         const tbl = assertIdent(table, '表名');
-        const p = poolFor(db);
-        const res = await p.query(
-          `SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.character_maximum_length,
+        const { res, pks } = await runPoolRead(db, async (p) => {
+          const res = await p.query(
+            `SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.character_maximum_length,
                   col_description((quote_ident($1) || '.' || quote_ident($2))::regclass, c.ordinal_position) AS col_comment
            FROM information_schema.columns c
            WHERE c.table_schema = $1 AND c.table_name = $2
            ORDER BY c.ordinal_position`,
-          [schema, tbl],
-        );
-        if (res.rows.length === 0) throw new Error(`表不存在: ${db ? db + '.' : ''}${schema}.${tbl}`);
-        const pks = await p.query(
-          `SELECT kcu.column_name FROM information_schema.table_constraints tc
+            [schema, tbl],
+          );
+          if (res.rows.length === 0) throw new Error(`表不存在: ${db ? db + '.' : ''}${schema}.${tbl}`);
+          const pks = await p.query(
+            `SELECT kcu.column_name FROM information_schema.table_constraints tc
            JOIN information_schema.key_column_usage kcu
              ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
            WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
-          [schema, tbl],
-        );
+            [schema, tbl],
+          );
+          return { res, pks };
+        });
         const pkSet = new Set(pks.rows.map((r) => String(r.column_name)));
         return res.rows.map((r): ColumnInfo => {
           const len = r.character_maximum_length;
@@ -829,7 +887,7 @@ export async function createPgLikeAdapter(
         const lim = clampLimit(limit);
         const off = clampOffset(offset);
         const sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(tbl)} LIMIT $1 OFFSET $2`;
-        const res = db ? await poolFor(db).query(sql, [lim, off]) : await run(sql, [lim, off]);
+        const res = await runPoolRead(db, (p) => p.query(sql, [lim, off]));
         return toQueryResult(res);
       }),
 
@@ -855,7 +913,7 @@ export async function createPgLikeAdapter(
         }
         // COUNT 返回 bigint（驱动常转字符串），Number 归一
         const sql = `SELECT COUNT(*)::bigint AS n FROM ${target}${where}`;
-        const res = db ? await poolFor(db).query(sql, params) : await run(sql, params);
+        const res = await runPoolRead(db, (p) => p.query(sql, params));
         return res.rows[0] ? Number(res.rows[0]!.n) : 0;
       }),
 
@@ -869,7 +927,7 @@ export async function createPgLikeAdapter(
         if (!w.where) return { columns: [], rows: [], rowCount: 0 };
         const sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(tbl)} WHERE ${w.where} LIMIT $${w.params.length + 1} OFFSET $${w.params.length + 2}`;
         const params = [...w.params, lim, off];
-        const res = db ? await poolFor(db).query(sql, params) : await run(sql, params);
+        const res = await runPoolRead(db, (p) => p.query(sql, params));
         return toQueryResult(res);
       }),
 
@@ -884,7 +942,7 @@ export async function createPgLikeAdapter(
         const { where, params } = buildFilterWhereSql(conds, logic, filterDialect, logics);
         const sql = `SELECT * FROM ${quoteIdent(schema)}.${quoteIdent(tbl)} WHERE ${where} LIMIT $${params.length + 1} OFFSET $${params.length + 2}`;
         const all = [...params, lim, off];
-        const res = db ? await poolFor(db).query(sql, all) : await run(sql, all);
+        const res = await runPoolRead(db, (p) => p.query(sql, all));
         return toQueryResult(res);
       }),
 

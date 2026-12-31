@@ -78,6 +78,55 @@ export function normalizeCell(v: unknown, maxStringLen = MAX_CELL_STRING_LEN): N
   return s.length > MAX_JSON_LEN ? `${s.slice(0, MAX_JSON_LEN)}…[已截断]` : s;
 }
 
+const STALE_SOCKET_CODES: ReadonlySet<string> = new Set([
+  'PROTOCOL_CONNECTION_LOST',
+  'EPIPE',
+  'ECONNRESET',
+  'ECONNABORTED',
+  'ENETRESET',
+]);
+
+const STALE_RW_CODES: ReadonlySet<string> = new Set([
+  'EADDRNOTAVAIL',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENETDOWN',
+]);
+
+/**
+ * 判断异常是否属于“已建池的旧连接失效”（如 macOS 休眠/切网/VPN 重连后的 `read EADDRNOTAVAIL`、
+ * 服务端 `wait_timeout` 断开的 `PROTOCOL_CONNECTION_LOST` / `ECONNRESET` / `EPIPE` 等）。
+ * 明确排除建连阶段错误（`connect E*`）与 SQL 执行超时，仅用于幂等读操作整池替换后的单次透明重试。
+ */
+export function isStaleSocketError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; syscall?: unknown; message?: unknown };
+  const code = typeof e.code === 'string' ? e.code.toUpperCase() : '';
+  const syscall = typeof e.syscall === 'string' ? e.syscall.toLowerCase() : '';
+  const msg = typeof e.message === 'string' ? e.message : '';
+
+  if (
+    code === 'PROTOCOL_SEQUENCE_TIMEOUT' ||
+    syscall === 'connect' ||
+    /\bconnect\s+E[A-Z0-9_]+\b/i.test(msg) ||
+    /Query inactivity timeout|Query read timeout|statement timeout/i.test(msg)
+  ) {
+    return false;
+  }
+  if (STALE_SOCKET_CODES.has(code)) return true;
+  if (STALE_RW_CODES.has(code) && (syscall === 'read' || syscall === 'write')) return true;
+  if (
+    /\b(?:read|write)\s+(?:EADDRNOTAVAIL|ECONNRESET|EPIPE|ETIMEDOUT|ECONNABORTED|ENETRESET|EHOSTUNREACH|ENETUNREACH|ENETDOWN)\b/i.test(
+      msg,
+    ) ||
+    /PROTOCOL_CONNECTION_LOST|Connection lost|Connection terminated unexpectedly|closed state/i.test(msg)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function humanize<T>(label: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();

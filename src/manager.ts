@@ -1499,7 +1499,7 @@ export class DbToolService {
   private maybeEvictAdapter(connId: string, mode: AccessMode, err: unknown): void {
     const msg = this.errText(err);
     if (
-      !/ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|ENOTFOUND|PROTOCOL_CONNECTION_LOST|Connection terminated|ClientClosedError|The client is closed|Socket closed|Pool is closed|database is not open|MongoTopologyClosedError|MongoClientClosedError|连接已关闭|重连次数超限|Called end on pool/i.test(
+      !/ECONNRESET|ECONNREFUSED|ECONNABORTED|EADDRNOTAVAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENETRESET|EPIPE|ETIMEDOUT|ENOTFOUND|PROTOCOL_CONNECTION_LOST|Connection lost|Connection terminated|closed state|ClientClosedError|The client is closed|Socket closed|Pool is closed|database is not open|MongoTopologyClosedError|MongoClientClosedError|连接已关闭|重连次数超限|Called end on pool/i.test(
         msg,
       )
     ) {

@@ -2,6 +2,13 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.4] - 2026-12-31
+
+### Fixed
+- **MySQL & PostgreSQL Stale-Socket Recovery (`read EADDRNOTAVAIL`)**: Fixed `mysql2` pool configuration (`maxIdle: 4 < connectionLimit: 10`, `idleTimeout: 30000`, `keepAliveInitialDelay: 10000`) so `mysql2`'s idle reaper actually runs instead of keeping dead sockets after macOS sleep/wake, Wi-Fi switches, or VPN reconnects; enabled PostgreSQL `keepAlive: true` (`keepAliveInitialDelayMillis: 10000`); added shared `isStaleSocketError()` detection and concurrency-safe single-retry pool replacement on idempotent read operations (`filterRows`, `countRows`, `previewRows`, `searchRows`, `describeTable`, `listTables`, `listDatabases`, `searchTables`, `testConnect`, and non-transactional read-only `query`) while never retrying writes, active transactions, connect failures, or query timeouts.
+- **Adapter Eviction & Diagnostics**: Expanded `DbToolService.maybeEvictAdapter` to evict cached adapters on `EADDRNOTAVAIL`, `EHOSTUNREACH`, `ENETUNREACH`, `ENETDOWN`, `ENETRESET`, `ECONNABORTED`, `Connection lost`, and `closed state`; added localized `friendlyConnectError` guidance for `EADDRNOTAVAIL`, `ECONNABORTED`, and `ENETDOWN`.
+- **Tests**: Added regression tests in `tests/regressions.spec.ts` covering stale-socket classification, MySQL/PG concurrent read recovery, write/transaction non-retry invariants, and `EADDRNOTAVAIL` adapter eviction (75 tests total).
+
 ## [1.2.3] - 2026-12-30
 
 ### Security
