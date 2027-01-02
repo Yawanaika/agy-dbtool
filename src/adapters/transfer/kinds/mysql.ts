@@ -143,18 +143,38 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
       [db, tbl],
     );
     if (rows.length === 0) throw new Error(`表不存在: ${db}.${tbl}`);
-    const columns: TransferColumn[] = rows.map((r) => {
+    const pkOrder = new Map<string, number>();
+    const pkCount = rows.filter((r) => r.COLUMN_KEY === 'PRI').length;
+    if (pkCount > 1) {
+      try {
+        const pkRows = await queryRows(
+          `SELECT COLUMN_NAME, SEQ_IN_INDEX FROM information_schema.STATISTICS
+           WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY'
+           ORDER BY SEQ_IN_INDEX`,
+          [db, tbl],
+        );
+        for (const p of pkRows) {
+          pkOrder.set(String(p.COLUMN_NAME), Number(p.SEQ_IN_INDEX));
+        }
+      } catch {
+        // ignore; fall back to column ordinal position
+      }
+    }
+    const columns: TransferColumn[] = rows.map((r, idx) => {
       const columnType = String(r.COLUMN_TYPE ?? '');
       const precision = r.NUMERIC_PRECISION == null ? undefined : Number(r.NUMERIC_PRECISION);
       const scale = r.NUMERIC_SCALE == null ? undefined : Number(r.NUMERIC_SCALE);
       const length = r.CHARACTER_MAXIMUM_LENGTH == null ? undefined : Number(r.CHARACTER_MAXIMUM_LENGTH);
       const base = columnType.split('(')[0]?.toLowerCase() ?? '';
+      const name = String(r.COLUMN_NAME);
+      const isPk = r.COLUMN_KEY === 'PRI';
       return {
-        name: String(r.COLUMN_NAME),
+        name,
         midType: mysqlTypeToMid(columnType),
         sourceType: columnType,
         nullable: r.IS_NULLABLE === 'YES',
-        primaryKey: r.COLUMN_KEY === 'PRI',
+        primaryKey: isPk,
+        ...(isPk ? { primaryKeyOrder: pkOrder.get(name) ?? idx + 1 } : {}),
         autoIncrement: typeof r.EXTRA === 'string' && r.EXTRA.includes('auto_increment'),
         length,
         precision: base === 'decimal' || base === 'numeric' || base === 'dec' || base === 'fixed' ? precision : undefined,
@@ -277,6 +297,17 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
           ? `SELECT ${cols} FROM ${tbl} ORDER BY ${key} LIMIT ?`
           : `SELECT ${cols} FROM ${tbl} WHERE ${key} > ? ORDER BY ${key} LIMIT ?`;
         params = cursor.after === null ? [limit] : [cursor.after, limit];
+      } else if (cursor.mode === 'composite_keyset') {
+        const keyCols = cursor.columns.map((c) => quoteIdent(assertIdent(c, '复合主键列'), '`'));
+        const orderBy = keyCols.join(', ');
+        if (cursor.after === null) {
+          sql = `SELECT ${cols} FROM ${tbl} ORDER BY ${orderBy} LIMIT ?`;
+          params = [limit];
+        } else {
+          const placeholders = keyCols.map(() => '?').join(', ');
+          sql = `SELECT ${cols} FROM ${tbl} WHERE (${orderBy}) > (${placeholders}) ORDER BY ${orderBy} LIMIT ?`;
+          params = [...cursor.after, limit];
+        }
       } else if (cursor.mode === 'range') {
         const key = quoteIdent(cursor.column, '`');
         const conds: string[] = [];
@@ -293,7 +324,7 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
         sql = `SELECT ${cols} FROM ${tbl}${where} ORDER BY ${key} LIMIT ?`;
         params = [...binds, limit];
       } else {
-        sql = `SELECT ${cols} FROM ${tbl} LIMIT ? OFFSET ?`;
+        sql = `SELECT ${cols} FROM ${tbl} ORDER BY ${cols} LIMIT ? OFFSET ?`;
         params = [limit, cursor.offset];
       }
       const rows = await queryRows(sql, params);
@@ -308,6 +339,82 @@ export function createMysqlTransferReader(raw: MysqlRaw): TransferReader {
       const t = describeCache.get(table);
       const col = t?.columns.find((c) => c.name === column);
       return mysqlMaterializeCell(rows[0]?.k ?? null, col);
+    },
+
+    keyRange: async (table, column) => {
+      const db = defaultDb();
+      const tbl = `${quoteIdent(db, '`')}.${quoteIdent(assertIdent(table, '表名'), '`')}`;
+      const key = quoteIdent(assertIdent(column, '分片键'), '`');
+      const rows = await queryRows(`SELECT MIN(${key}) AS lo, MAX(${key}) AS hi FROM ${tbl}`);
+      const r = rows[0];
+      if (!r || r.lo == null || r.hi == null) return null;
+      const t = describeCache.get(table);
+      const col = t?.columns.find((c) => c.name === column);
+      return {
+        min: mysqlMaterializeCell(r.lo, col),
+        max: mysqlMaterializeCell(r.hi, col),
+      };
+    },
+
+    sampleShardBounds: async (table, column, offsets, isCancelled) => {
+      if (offsets.length === 0) return [];
+      const db = defaultDb();
+      const tbl = `${quoteIdent(db, '`')}.${quoteIdent(assertIdent(table, '表名'), '`')}`;
+      const key = quoteIdent(assertIdent(column, '分片键'), '`');
+      const t = describeCache.get(table);
+      const col = t?.columns.find((c) => c.name === column);
+      const targets = [...new Set(offsets.map((o) => o + 1))].sort((a, b) => a - b);
+      try {
+        // MySQL 8+ 窗口函数单次有序索引扫描取全部目标位次
+        const placeholders = targets.map(() => '?').join(', ');
+        const rows = await queryRows(
+          `SELECT k FROM (SELECT ${key} AS k, ROW_NUMBER() OVER (ORDER BY ${key}) AS rn FROM ${tbl}) __agy_s WHERE rn IN (${placeholders}) ORDER BY rn`,
+          targets,
+        );
+        return rows.map((r) => mysqlMaterializeCell(r.k, col)).filter((v): v is TransferCell => v !== null);
+      } catch {
+        // MySQL 5.7 等不支持窗口函数时回退单点采样
+        const out: TransferCell[] = [];
+        for (const offset of offsets) {
+          if (isCancelled?.()) break;
+          const rows = await queryRows(`SELECT ${key} AS k FROM ${tbl} ORDER BY ${key} LIMIT 1 OFFSET ?`, [offset]);
+          if (rows[0]?.k == null) break;
+          const v = mysqlMaterializeCell(rows[0].k, col);
+          if (v !== null) out.push(v);
+        }
+        return out;
+      }
+    },
+
+    readAllBatches: async function* (table, batchSize, isCancelled) {
+      const t = await describe(table);
+      const db = defaultDb();
+      const tbl = `${quoteIdent(db, '`')}.${quoteIdent(t.name, '`')}`;
+      const cols = t.columns.map((c) => quoteIdent(c.name, '`')).join(', ');
+      const conn = await pool.getConnection();
+      let inTx = false;
+      try {
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+        inTx = true;
+        const safeBatch = Math.max(1, Math.floor(batchSize));
+        for (let offset = 0; ; offset += safeBatch) {
+          if (isCancelled?.()) return;
+          const [rows] = await conn.query(
+            `SELECT ${cols} FROM ${tbl} ORDER BY ${cols} LIMIT ? OFFSET ?`,
+            [safeBatch, offset],
+          );
+          const list = (Array.isArray(rows) ? rows : []) as RowDataPacket[];
+          if (list.length === 0) return;
+          yield list.map((r) => t.columns.map((c) => mysqlMaterializeCell(r[c.name], c)));
+          if (list.length < safeBatch) return;
+        }
+      } finally {
+        if (inTx) {
+          await conn.query('ROLLBACK').catch(() => {});
+        }
+        conn.release();
+      }
     },
 
     close: async () => {

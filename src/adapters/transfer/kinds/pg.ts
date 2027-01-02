@@ -141,14 +141,16 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
     );
     if (rows.length === 0) throw new Error(`表不存在: ${schema}.${tbl}`);
     const pks = await q(
-      `SELECT kcu.column_name FROM information_schema.table_constraints tc
+      `SELECT kcu.column_name, kcu.ordinal_position FROM information_schema.table_constraints tc
        JOIN information_schema.key_column_usage kcu
          ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
         AND tc.table_name = kcu.table_name
-       WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2`,
+       WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2
+       ORDER BY kcu.ordinal_position`,
       [schema, tbl],
     );
-    const pkSet = new Set(pks.map((r) => String(r.column_name)));
+    const pkOrder = new Map<string, number>();
+    pks.forEach((r, idx) => pkOrder.set(String(r.column_name), Number(r.ordinal_position ?? idx + 1)));
     // 自增列检测：serial 家族的 nextval 默认值 + PG10+ IDENTITY 列（attidentity）
     const [autoRows, oid] = await Promise.all([
       q(
@@ -187,7 +189,8 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
         midType: isArray ? 'json' : pgTypeToMid(dataType),
         sourceType: dataType,
         nullable: r.is_nullable === 'YES',
-        primaryKey: pkSet.has(name),
+        primaryKey: pkOrder.has(name),
+        ...(pkOrder.has(name) ? { primaryKeyOrder: pkOrder.get(name) } : {}),
         autoIncrement: autoByDefault || autoSet.has(name),
         length: r.character_maximum_length == null ? undefined : Number(r.character_maximum_length),
         precision: r.numeric_precision == null ? undefined : Number(r.numeric_precision),
@@ -244,6 +247,17 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
           ? `SELECT ${cols} FROM ${tbl} ORDER BY ${key} LIMIT $1`
           : `SELECT ${cols} FROM ${tbl} WHERE ${key} > $1 ORDER BY ${key} LIMIT $2`;
         params = cursor.after === null ? [limit] : [toPgBind(cursor.after), limit];
+      } else if (cursor.mode === 'composite_keyset') {
+        const keyCols = cursor.columns.map((c) => quoteIdent(assertIdent(c, '复合主键列')));
+        const orderBy = keyCols.join(', ');
+        if (cursor.after === null) {
+          sql = `SELECT ${cols} FROM ${tbl} ORDER BY ${orderBy} LIMIT $1`;
+          params = [limit];
+        } else {
+          const placeholders = keyCols.map((_, idx) => `$${idx + 1}`).join(', ');
+          sql = `SELECT ${cols} FROM ${tbl} WHERE (${orderBy}) > (${placeholders}) ORDER BY ${orderBy} LIMIT $${keyCols.length + 1}`;
+          params = [...cursor.after.map((v) => toPgBind(v)), limit];
+        }
       } else if (cursor.mode === 'range') {
         const key = quoteIdent(cursor.column);
         const conds: string[] = [];
@@ -260,7 +274,7 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
         sql = `SELECT ${cols} FROM ${tbl}${where} ORDER BY ${key} LIMIT $${binds.length + 1}`;
         params = [...binds, limit];
       } else {
-        sql = `SELECT ${cols} FROM ${tbl} LIMIT $1 OFFSET $2`;
+        sql = `SELECT ${cols} FROM ${tbl} ORDER BY ${cols} LIMIT $1 OFFSET $2`;
         params = [limit, cursor.offset];
       }
       const rows = await q(sql, params);
@@ -274,6 +288,62 @@ export function createPgTransferReader(pool: PgLikePool, schema: string): Transf
         [offset],
       );
       return pgMaterializeCell(rows[0]?.k ?? null);
+    },
+
+    keyRange: async (table, column) => {
+      const key = quoteIdent(assertIdent(column, '分片键'));
+      const tbl = `${quoteIdent(schema)}.${quoteIdent(assertIdent(table, '表名'))}`;
+      const rows = await q(`SELECT MIN(${key}) AS lo, MAX(${key}) AS hi FROM ${tbl}`);
+      const r = rows[0];
+      if (!r || r.lo == null || r.hi == null) return null;
+      return { min: pgMaterializeCell(r.lo), max: pgMaterializeCell(r.hi) };
+    },
+
+    sampleShardBounds: async (table, column, offsets) => {
+      if (offsets.length === 0) return [];
+      const key = quoteIdent(assertIdent(column, '分片键'));
+      const tbl = `${quoteIdent(schema)}.${quoteIdent(assertIdent(table, '表名'))}`;
+      // 单次有序索引扫描取全部目标位次（1-based rn = offset + 1），替代 N 次串行 OFFSET
+      const targets = [...new Set(offsets.map((o) => o + 1))].sort((a, b) => a - b);
+      const rows = await q(
+        `WITH ordered AS (SELECT ${key} AS k, row_number() OVER (ORDER BY ${key}) AS rn FROM ${tbl})
+         SELECT k FROM ordered WHERE rn = ANY($1::bigint[]) ORDER BY rn`,
+        [targets],
+      );
+      return rows.map((r) => pgMaterializeCell(r.k)).filter((v): v is TransferCell => v !== null);
+    },
+
+    readAllBatches: async function* (table, batchSize, isCancelled) {
+      const t = await describe(table);
+      const tbl = `${quoteIdent(schema)}.${quoteIdent(t.name)}`;
+      const cols = t.columns.map((c) => quoteIdent(c.name)).join(', ');
+      const client = await pool.connect();
+      const cursorName = `agy_tr_cur_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      let openedCursor = false;
+      let inTx = false;
+      try {
+        await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        inTx = true;
+        await client.query(`DECLARE ${cursorName} NO SCROLL CURSOR FOR SELECT ${cols} FROM ${tbl}`);
+        openedCursor = true;
+        const safeBatch = Math.max(1, Math.floor(batchSize));
+        for (;;) {
+          if (isCancelled?.()) return;
+          const res = await client.query(`FETCH ${safeBatch} FROM ${cursorName}`);
+          const rows = (res.rows ?? []) as Record<string, unknown>[];
+          if (rows.length === 0) return;
+          yield rows.map((r) => t.columns.map((c) => pgMaterializeCell(r[c.name])));
+          if (rows.length < safeBatch) return;
+        }
+      } finally {
+        if (openedCursor) {
+          await client.query(`CLOSE ${cursorName}`).catch(() => {});
+        }
+        if (inTx) {
+          await client.query('ROLLBACK').catch(() => {});
+        }
+        client.release();
+      }
     },
 
     // 结构随迁：二级索引（排除主键约束索引；表达式/部分索引与非 btree 特型不进清单——

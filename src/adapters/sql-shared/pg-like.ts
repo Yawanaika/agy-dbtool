@@ -21,6 +21,7 @@ import {
   clampOffset,
   DEFAULT_SQL_QUERY_MAX_ROWS,
   DEFAULT_SQL_QUERY_TIMEOUT_MS,
+  disambiguateColumns,
   escapeLikePattern,
   humanize,
   isStaleSocketError,
@@ -30,7 +31,7 @@ import {
 } from './common.js';
 import { buildFilterWhereSql, parseBrowseFilters, pgLikeDialect } from './filters.js';
 import { conciseServerInfo } from '../connect-feedback.js';
-import { lexSql, sqlHead } from '../../guard/index.js';
+import { classifyStatement, lexSql, sqlHead } from '../../guard/index.js';
 
 /** ro 模式下 query 允许的读语句首词白名单 */
 const PG_RO_READ_HEADS: ReadonlySet<string> = new Set([
@@ -42,23 +43,34 @@ const PG_RO_READ_HEADS: ReadonlySet<string> = new Set([
   'values',
 ]);
 
-function disambiguateColumns(rawNames: string[]): string[] {
-  const seen = new Map<string, number>();
-  return rawNames.map((name) => {
-    const count = (seen.get(name) ?? 0) + 1;
-    seen.set(name, count);
-    return count === 1 ? name : `${name} (${count})`;
-  });
-}
-
 /** 与 pg 驱动结构兼容的最小接口 */
 export interface PgLikeResult {
   rows: Record<string, unknown>[];
   fields?: { name: string }[];
   rowCount: number | null;
 }
+export interface PgLikeConnection {
+  close(opts: { type: 'S' | 'P'; name: string }): void;
+  sync(): void;
+  once?(event: string, cb: (...args: unknown[]) => void): unknown;
+  off?(event: string, cb: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, cb: (...args: unknown[]) => void): unknown;
+}
+export interface PgLikeQueryInstance {
+  portal?: string;
+  rows?: number;
+  callback?: (err: unknown, result?: PgLikeResult) => void;
+  handlePortalSuspended(connection: PgLikeConnection): void;
+  handleError(err: unknown, connection: PgLikeConnection): void;
+  submit(connection: PgLikeConnection): unknown;
+}
+export type PgLikeQueryCtor = new (
+  config: Record<string, unknown>,
+  values?: unknown[],
+  callback?: (err: unknown, result?: PgLikeResult) => void,
+) => PgLikeQueryInstance;
 export interface PgLikeClient {
-  query(text: string, values?: unknown[]): Promise<PgLikeResult>;
+  query(text: string | PgLikeQueryInstance, values?: unknown[]): Promise<PgLikeResult>;
   /** pg 约定：release(err) 会销毁该连接并让等待的 acquire 收到错误 */
   release(err?: unknown): void;
 }
@@ -67,7 +79,7 @@ export interface PgLikePool {
   on(event: 'error', cb: (err: Error, client?: PgLikeClient) => void): unknown;
   on(event: 'connect', cb: (client: PgLikeClient) => void): unknown;
   on(event: string, cb: (...args: unknown[]) => void): unknown;
-  query(text: string, values?: unknown[]): Promise<PgLikeResult>;
+  query(text: string | PgLikeQueryInstance, values?: unknown[]): Promise<PgLikeResult>;
   connect(): Promise<PgLikeClient>;
   end(): Promise<void>;
 }
@@ -80,6 +92,8 @@ export interface PgLikeProbeClient {
 export interface PgLikeDriver {
   Pool: new (config: Record<string, unknown>) => PgLikePool;
   Client?: new (config: Record<string, unknown>) => PgLikeProbeClient;
+  /** pg 原生导出 Query（支持扩展协议 Portal Execute(rows) 单页截断，限制驱动端与服务端内存） */
+  Query?: PgLikeQueryCtor;
   /** pg 官方导出 pg.types（getTypeParser/setTypeParser）；传输池按 Client 官方 types 配置面注入按 OID 的解析覆盖 */
   types?: { getTypeParser(oid: number, format?: string): (v: unknown) => unknown };
 }
@@ -540,14 +554,93 @@ export async function createPgLikeAdapter(
     return { columns, rows, rowCount: rows.length, ...(truncated ? { truncated: true } : {}) };
   }
 
-  function execClientQuery(
-    target: { query(text: string, values?: unknown[]): Promise<PgLikeResult> },
+  /**
+   * 基于 PostgreSQL 扩展协议 Portal `Execute(maxRows + 1)` 的有界读查询：
+   * 驱动与服务端最多拉取 maxRows + 1 行（多读 1 行判断截断），收到 PortalSuspended
+   * 后立即 Close(portal) + Sync 归还干净连接，不把百万行结果缓冲到 Node 内存。
+   */
+  function createBoundedPgQuery(
+    QueryCtor: PgLikeQueryCtor,
     sql: string,
     params: unknown[],
-    opts?: { arrayMode?: boolean; extended?: boolean },
+    maxRows: number,
+    arrayMode: boolean,
+  ): { query: PgLikeQueryInstance; promise: Promise<PgLikeResult> } {
+    let resolveP!: (r: PgLikeResult) => void;
+    let rejectP!: (e: unknown) => void;
+    const promise = new Promise<PgLikeResult>((resolve, reject) => {
+      resolveP = resolve;
+      rejectP = reject;
+    });
+    const baseProto = QueryCtor.prototype as PgLikeQueryInstance;
+    const query = new QueryCtor(
+      {
+        text: sql,
+        values: params,
+        queryMode: 'extended',
+        rows: maxRows + 1,
+        ...(arrayMode ? { rowMode: 'array' } : {}),
+      },
+      undefined,
+      (err, res) => {
+        if (err) rejectP(err);
+        else resolveP(res ?? { rows: [], fields: [], rowCount: 0 });
+      },
+    );
+    let synced = false;
+    query.handlePortalSuspended = (connection: PgLikeConnection) => {
+      if (!synced) {
+        synced = true;
+        connection.close({ type: 'P', name: query.portal || '' });
+        connection.sync();
+      }
+    };
+    const origHandleError = baseProto.handleError;
+    query.handleError = (err: unknown, connection: PgLikeConnection) => {
+      if (!synced && connection && typeof connection.sync === 'function') {
+        synced = true;
+        connection.sync();
+        if (typeof connection.once === 'function') {
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            const detach = connection.off ?? connection.removeListener;
+            detach?.call(connection, 'readyForQuery', finish);
+            detach?.call(connection, 'end', finish);
+            detach?.call(connection, 'error', finish);
+            origHandleError.call(query, err, connection);
+          };
+          connection.once('readyForQuery', finish);
+          connection.once('end', finish);
+          connection.once('error', finish);
+          return;
+        }
+      }
+      origHandleError.call(query, err, connection);
+    };
+    return { query, promise };
+  }
+
+  function execClientQuery(
+    target: { query(text: string | PgLikeQueryInstance, values?: unknown[]): Promise<PgLikeResult> },
+    sql: string,
+    params: unknown[],
+    opts?: { arrayMode?: boolean; extended?: boolean; maxRows?: number },
   ): Promise<PgLikeResult> {
     const arrayMode = opts?.arrayMode === true;
     const extended = opts?.extended === true;
+    const maxRows = opts?.maxRows;
+    if (
+      maxRows !== undefined &&
+      maxRows > 0 &&
+      typeof Driver.Query === 'function'
+    ) {
+      const { query, promise } = createBoundedPgQuery(Driver.Query, sql, params, maxRows, arrayMode);
+      // pg's client.query(submittable) returns the submittable synchronously (not a Promise)
+      void target.query(query);
+      return promise;
+    }
     if (arrayMode || extended) {
       const cfg: {
         text: string;
@@ -567,12 +660,13 @@ export async function createPgLikeAdapter(
     sql: string,
     params: unknown[] | undefined,
     database: string | undefined,
-    opts?: { arrayMode?: boolean; timeoutMs?: number; extended?: boolean; retryStale?: boolean },
+    opts?: { arrayMode?: boolean; timeoutMs?: number; extended?: boolean; retryStale?: boolean; maxRows?: number },
   ): Promise<PgLikeResult> {
     assertOpen();
     const bindParams = params ?? [];
     const arrayMode = opts?.arrayMode === true;
     const extended = readOnly || opts?.extended === true;
+    const maxRows = opts?.maxRows;
     const timeoutMs =
       typeof opts?.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
         ? Math.floor(opts.timeoutMs)
@@ -586,7 +680,7 @@ export async function createPgLikeAdapter(
           throw new Error('事务进行中不支持跨库/跨模式路由，请先提交或回滚事务');
         }
       }
-      return execClientQuery(txClient, sql, bindParams, { arrayMode, extended });
+      return execClientQuery(txClient, sql, bindParams, { arrayMode, extended, maxRows });
     }
 
     let dbName: string | null = null;
@@ -604,7 +698,7 @@ export async function createPgLikeAdapter(
     const needClient = readOnly || schemaName !== null || timeoutMs !== undefined;
     const execOnPool = async (targetPool: PgLikePool): Promise<PgLikeResult> => {
       if (!needClient) {
-        return execClientQuery(targetPool, sql, bindParams, { arrayMode, extended });
+        return execClientQuery(targetPool, sql, bindParams, { arrayMode, extended, maxRows });
       }
       const client = await targetPool.connect();
       let releaseErr: Error | undefined;
@@ -634,7 +728,7 @@ export async function createPgLikeAdapter(
           await client.query(`SET statement_timeout = ${timeoutMs}`);
           setTimeoutOk = true;
         }
-        return await execClientQuery(client, sql, bindParams, { arrayMode, extended });
+        return await execClientQuery(client, sql, bindParams, { arrayMode, extended, maxRows });
       } finally {
         if (inRoTx) {
           await execClientQuery(client, 'ROLLBACK', [], { extended: true }).catch(recordReleaseErr);
@@ -733,13 +827,18 @@ export async function createPgLikeAdapter(
             '只读(ro)模式下 query 仅允许读语句（select/with/show/explain/table/values），写操作或状态变更请使用可写连接',
           );
         }
+        const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
+        const isPureRead =
+          PG_RO_READ_HEADS.has(head) &&
+          !lexSql(sql, 'postgresql').hasMultiStatement &&
+          !classifyStatement('postgresql', sql, 'query').mutates;
         const res = await runTargeted(sql, params, database, {
           arrayMode: true,
           extended: true,
           timeoutMs: queryOpts?.timeoutMs,
           retryStale: !txClient && PG_RO_READ_HEADS.has(head),
+          ...(maxRows > 0 && isPureRead ? { maxRows } : {}),
         });
-        const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
         return toQueryResult(res, maxRows);
       }),
 

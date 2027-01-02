@@ -127,6 +127,25 @@ export function isStaleSocketError(err: unknown): boolean {
   return false;
 }
 
+export function disambiguateColumns(rawNames: string[]): string[] {
+  const seen = new Map<string, number>();
+  return rawNames.map((name) => {
+    const count = (seen.get(name) ?? 0) + 1;
+    seen.set(name, count);
+    return count === 1 ? name : `${name} (${count})`;
+  });
+}
+
+export function findDuplicateColumnNames(rawNames: string[]): string[] {
+  const seen = new Set<string>();
+  const dups = new Set<string>();
+  for (const name of rawNames) {
+    if (seen.has(name)) dups.add(name);
+    else seen.add(name);
+  }
+  return [...dups];
+}
+
 export async function humanize<T>(label: string, fn: () => Promise<T>): Promise<T> {
   try {
     return await fn();

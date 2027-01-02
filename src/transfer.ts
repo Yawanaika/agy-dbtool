@@ -15,7 +15,9 @@ import type { ResolvedConnection } from './adapters/types.js';
 import {
   createTransferReader,
   createTransferWriter,
+  type ShardKeyType,
   type TransferCell,
+  type TransferColumn,
   type TransferForeignKey,
   type TransferIndex,
   type TransferReader,
@@ -23,6 +25,7 @@ import {
   type TransferWriter,
   type WriteMode,
 } from './adapters/transfer/model.js';
+import { assertDistinctTransferTarget } from './adapters/transfer/same-target.js';
 import {
   edgeKey,
   planDependencies,
@@ -109,6 +112,21 @@ const MAX_TABLE_CONCURRENCY = 16;
 const MAX_SHARD_CONCURRENCY = 32;
 /** 失败分片重试次数 */
 const SHARD_RETRIES = 1;
+/** 同步驱动（如 SQLite）时间片让出阈值：避免长传输阻塞定时器取消与进度查询消息（D8） */
+const EVENT_LOOP_SLICE_MS = 4;
+/** 支持复合主键有序游标比较的中间类型 */
+const COMPOSITE_KEY_TYPES: ReadonlySet<string> = new Set([
+  'int',
+  'bigint',
+  'decimal',
+  'string',
+  'text',
+  'date',
+  'time',
+  'datetime',
+  'timestamptz',
+  'boolean',
+]);
 
 let seq = 0;
 
@@ -231,18 +249,97 @@ export function startTransferTask(
     resolveFinished?.(snapshot());
   };
 
-  /** 分片切块：按总行数均匀采样边界键 -> [lo, hi) 区间清单（探测查询 <= 分片数） */
+  /** 任务级时间片让出：防止同步 SQLite 驱动连续微任务饿死定时器/取消回调与 I/O（D8） */
+  let lastYieldAt = performance.now();
+  const maybeYield = async (force = false): Promise<void> => {
+    const now = performance.now();
+    if (!force && now - lastYieldAt < EVENT_LOOP_SLICE_MS) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    lastYieldAt = performance.now();
+  };
+
+  interface PreparedTable {
+    table: TransferTable;
+    totalRows: number;
+    keyType: ShardKeyType | null;
+    keyCol: TransferColumn | undefined;
+    compositeKeyCols: string[] | null;
+    shards: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> | null;
+  }
+
+  /** 将分片边界值转成 BigInt（供整数范围估算用） */
+  function toExactBigInt(v: TransferCell): bigint | null {
+    if (typeof v === 'bigint') return v;
+    if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v);
+    if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) return BigInt(v.trim());
+    return null;
+  }
+
+  /** 分片切块（DP1）：
+   *  1. 稠密整型主键（span <= totalRows * 2）走单次 O(1) MIN/MAX 范围切分，零 OFFSET 扫描；
+   *  2. 稀疏整型或非整型主键优先走单次有序采样 sampleShardBounds；
+   *  3. 未实现上述接口时回退 keyAt 采样。 */
   async function planShards(
     reader: TransferReader,
     table: string,
     column: string,
+    keyType: ShardKeyType,
     totalRows: number,
   ): Promise<Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }>> {
     const offsets = computeShardOffsets(totalRows, batchSize, MAX_SHARDS);
-    if (offsets.length === 0 || !reader.keyAt) return [{ lo: null, hi: null, index: 0 }];
+    if (offsets.length === 0) return [{ lo: null, hi: null, index: 0 }];
+    const shardCount = offsets.length + 1;
+
+    // 1. 整型主键范围估算：由鸽巢原理，唯一整数键 span <= 2 * totalRows 时单分片最多 2x 均值
+    if ((keyType === 'int' || keyType === 'bigint') && reader.keyRange) {
+      const range = await reader.keyRange(table, column);
+      if (range !== null) {
+        const minBig = toExactBigInt(range.min);
+        const maxBig = toExactBigInt(range.max);
+        if (minBig !== null && maxBig !== null && maxBig > minBig) {
+          const span = maxBig - minBig + 1n;
+          if (span >= BigInt(shardCount) && span <= BigInt(Math.max(1, totalRows)) * 2n) {
+            const asNumber = typeof range.min === 'number' && typeof range.max === 'number';
+            const bounds: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> = [];
+            let prev: TransferCell | null = null;
+            for (let i = 1; i < shardCount; i += 1) {
+              const b = minBig + (span * BigInt(i)) / BigInt(shardCount);
+              const key: TransferCell =
+                asNumber && b >= BigInt(Number.MIN_SAFE_INTEGER) && b <= BigInt(Number.MAX_SAFE_INTEGER)
+                  ? Number(b)
+                  : b;
+              if (prev !== null && sameTransferKey(key, prev)) continue;
+              bounds.push({ lo: prev, hi: key, index: bounds.length });
+              prev = key;
+            }
+            bounds.push({ lo: bounds.length > 0 ? prev : null, hi: null, index: bounds.length });
+            return bounds;
+          }
+        }
+      }
+    }
+
+    // 2. 单次有序扫描批量采样全部边界键
+    if (reader.sampleShardBounds) {
+      const sampled = await reader.sampleShardBounds(table, column, offsets, () => cancelled);
+      const bounds: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> = [];
+      let prev: TransferCell | null = null;
+      for (const key of sampled) {
+        if (prev !== null && sameTransferKey(key, prev)) continue;
+        bounds.push({ lo: prev, hi: key, index: bounds.length });
+        prev = key;
+      }
+      bounds.push({ lo: bounds.length > 0 ? prev : null, hi: null, index: bounds.length });
+      return bounds;
+    }
+
+    // 3. 回退单点 keyAt 探测
+    if (!reader.keyAt) return [{ lo: null, hi: null, index: 0 }];
     const bounds: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> = [];
     let prev: TransferCell | null = null;
     for (const offset of offsets) {
+      if (cancelled) break;
+      await maybeYield();
       if (cancelled) break;
       const key = await reader.keyAt(table, column, offset);
       if (key === null) break; // 边界越界（实际行数少于估计）：提前收口
@@ -252,6 +349,82 @@ export function startTransferTask(
     }
     bounds.push({ lo: bounds.length > 0 ? prev : null, hi: null, index: bounds.length });
     return bounds;
+  }
+
+  /** 在任何破坏性目标操作（DROP / TRUNCATE）之前完成源表描述、元数据采集、分片规划与可读性探测（D2） */
+  async function prepareTable(
+    r: TransferReader,
+    name: string,
+    prog: TransferTableProgress,
+  ): Promise<PreparedTable> {
+    const t: TransferTable = await r.describe(name);
+    const totalRows = await r.count(name);
+    prog.totalRows = totalRows;
+
+    if (r.describeIndexes !== undefined && !structIdx.has(name)) {
+      try {
+        const idx = await r.describeIndexes(name);
+        if (idx.length > 0) structIdx.set(name, idx);
+      } catch (e) {
+        failures.push({
+          table: name,
+          shard: -1,
+          error: `结构随迁：读取源端索引失败: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
+    if (r.describeForeignKeys !== undefined && !structFks.has(name)) {
+      try {
+        const fks = await r.describeForeignKeys(name);
+        if (fks.length > 0) structFks.set(name, fks);
+      } catch (e) {
+        failures.push({
+          table: name,
+          shard: -1,
+          error: `结构随迁：读取源端外键失败: ${e instanceof Error ? e.message : String(e)}`,
+        });
+      }
+    }
+
+    const keyType = await r.shardKey(name);
+    const keyCol = keyType ? (t.columns.find((c) => c.primaryKey) ?? t.columns[0]) : undefined;
+
+    let compositeKeyCols: string[] | null = null;
+    if (keyType === null) {
+      const pkCols = t.columns
+        .filter((c) => c.primaryKey)
+        .slice()
+        .sort((a, b) => (a.primaryKeyOrder ?? 0) - (b.primaryKeyOrder ?? 0));
+      if (
+        pkCols.length >= 2 &&
+        pkCols.every((c) => !c.nullable && COMPOSITE_KEY_TYPES.has(c.midType))
+      ) {
+        compositeKeyCols = pkCols.map((c) => c.name);
+      }
+    }
+
+    const canShard =
+      keyType !== null &&
+      keyCol !== undefined &&
+      shardConcurrency > 1 &&
+      (r.keyRange !== undefined || r.sampleShardBounds !== undefined || r.keyAt !== undefined) &&
+      totalRows > batchSize * 2;
+
+    let shards: Array<{ lo: TransferCell | null; hi: TransferCell | null; index: number }> | null = null;
+    if (canShard && keyCol) {
+      shards = await planShards(r, name, keyCol.name, keyType, totalRows);
+    } else if (totalRows > 0 && (opts.writeMode === 'truncate' || opts.overwriteStructure)) {
+      // 破坏性写模式在清空/删表前探测源端可读性（1 行非破坏探测）
+      if (keyType !== null && keyCol) {
+        await r.readBatch(name, { mode: 'range', column: keyCol.name, lo: null, loInclusive: true, hi: null }, 1);
+      } else if (compositeKeyCols !== null) {
+        await r.readBatch(name, { mode: 'composite_keyset', columns: compositeKeyCols, after: null }, 1);
+      } else {
+        await r.readBatch(name, { mode: 'offset', offset: 0 }, 1);
+      }
+    }
+
+    return { table: t, totalRows, keyType, keyCol, compositeKeyCols, shards };
   }
 
   async function runShard(
@@ -268,6 +441,8 @@ export function startTransferTask(
     let retries = 0;
     for (;;) {
       if (cancelled) return false; // 取消中断：与「完整跑完」区分（表级 status 依赖此判定）
+      await maybeYield();
+      if (cancelled) return false;
       try {
         const rows = await reader.readBatch(
           t.name,
@@ -275,6 +450,10 @@ export function startTransferTask(
           batchSize,
         );
         if (rows.length === 0) return true;
+        // 读后、写前再查取消并按时间片让出（D8）
+        if (cancelled) return false;
+        await maybeYield();
+        if (cancelled) return false;
         // 两步累加：`+= await` 的读改写跨 await，分片并发共享 prog 时会丢其他分片的增量
         const written = await writer.writeBatch(t, rows);
         prog.rows += written;
@@ -293,43 +472,106 @@ export function startTransferTask(
     }
   }
 
-  async function runTable(name: string, prog: TransferTableProgress): Promise<void> {
+  /** 复合主键确定性游标链（D9）：按全部主键列顺序做 row-value keyset 分页 */
+  async function runCompositeKeyset(
+    reader: TransferReader,
+    writer: TransferWriter,
+    t: TransferTable,
+    keyCols: string[],
+    prog: TransferTableProgress,
+  ): Promise<boolean> {
+    const keyIndices = keyCols.map((col) => t.columns.findIndex((c) => c.name === col));
+    let after: TransferCell[] | null = null;
+    for (;;) {
+      if (cancelled) return false;
+      await maybeYield();
+      if (cancelled) return false;
+      const rows = await reader.readBatch(
+        t.name,
+        { mode: 'composite_keyset', columns: keyCols, after },
+        batchSize,
+      );
+      if (rows.length === 0) return true;
+      if (cancelled) return false;
+      await maybeYield();
+      if (cancelled) return false;
+      const written = await writer.writeBatch(t, rows);
+      prog.rows += written;
+      if (rows.length < batchSize) return true;
+      const lastRow = rows[rows.length - 1]!;
+      const nextAfter = keyIndices.map((idx) => (idx >= 0 ? (lastRow[idx] ?? null) : null));
+      if (nextAfter.some((v) => v === null)) {
+        throw new Error(`复合主键包含 NULL 值，无法安全推进复合游标（表 ${t.name}）`);
+      }
+      if (after !== null && nextAfter.every((v, i) => sameTransferKey(v, after![i]))) {
+        throw new Error(`composite_keyset 游标无进展（表 ${t.name}），已中止：源表结构可能在传输期间被变更`);
+      }
+      after = nextAfter;
+    }
+  }
+
+  /** 无主键表一致性快照流式扫描（D9）：单快照内流式分批读取，避免并发写入下无序 OFFSET 重读/漏读 */
+  async function runStreamSnapshot(
+    reader: TransferReader,
+    writer: TransferWriter,
+    t: TransferTable,
+    prog: TransferTableProgress,
+  ): Promise<boolean> {
+    for await (const rows of reader.readAllBatches!(t.name, batchSize, () => cancelled)) {
+      if (cancelled) return false;
+      await maybeYield();
+      if (cancelled) return false;
+      if (rows.length === 0) continue;
+      const written = await writer.writeBatch(t, rows);
+      prog.rows += written;
+      if (cancelled) return false;
+      await maybeYield();
+      if (cancelled) return false;
+    }
+    return !cancelled;
+  }
+
+  async function runTable(
+    name: string,
+    prog: TransferTableProgress,
+    sharedWriter?: TransferWriter,
+    prePrepared?: PreparedTable,
+  ): Promise<void> {
     // reader/writer 创建也在 try 内：单表连接失败只毁该表（进 failures），
     // 不冒泡终止整个任务；writer 失败时已打开的 reader 由 finally 关闭
     let reader: TransferReader | undefined;
-    let writer: TransferWriter | undefined;
+    let ownWriter: TransferWriter | undefined;
+    let disabledSelfFk = false;
     try {
+      if (cancelled) {
+        prog.status = 'cancelled';
+        return;
+      }
       prog.status = 'running';
-      emit({ type: 'table', status: 'running', table: name, rows: 0, totalRows: null });
+      emit({ type: 'table', status: 'running', table: name, rows: 0, totalRows: prog.totalRows });
       const r = await createTransferReader(source, srcLoc);
       reader = r; // 立即回填外层引用：writer 创建抛错时 finally 仍能关闭已打开的 reader
-      const w = await createTransferWriter(target, opts.writeMode, dstLoc);
-      writer = w;
-      const t: TransferTable = await r.describe(name);
-      prog.totalRows = await r.count(name);
-      // 结构随迁采集：源端索引/外键定义（读取失败不阻断数据传输，记入失败清单）
-      if (r.describeIndexes !== undefined || r.describeForeignKeys !== undefined) {
-        try {
-          const idx = await r.describeIndexes?.(name);
-          if (idx !== undefined && idx.length > 0) structIdx.set(name, idx);
-        } catch (e) {
-          failures.push({
-            table: name,
-            shard: -1,
-            error: `结构随迁：读取源端索引失败: ${e instanceof Error ? e.message : String(e)}`,
-          });
-        }
-        try {
-          const fks = await r.describeForeignKeys?.(name);
-          if (fks !== undefined && fks.length > 0) structFks.set(name, fks);
-        } catch (e) {
-          failures.push({
-            table: name,
-            shard: -1,
-            error: `结构随迁：读取源端外键失败: ${e instanceof Error ? e.message : String(e)}`,
-          });
-        }
+      // D2：所有源端探测与分片规划都在打开写端并执行任何清空/删除操作之前完成
+      const prepared = prePrepared ?? (await prepareTable(r, name, prog));
+      if (cancelled) {
+        prog.status = 'cancelled';
+        emit({ type: 'table', status: 'cancelled', table: name, rows: prog.rows, totalRows: prog.totalRows });
+        return;
       }
+
+      const w = sharedWriter ?? (await createTransferWriter(target, opts.writeMode, dstLoc));
+      if (!sharedWriter) ownWriter = w;
+      const t = prepared.table;
+
+      // SQLite 自引用外键表在无共享写端时临时关闭外键检查并在装载后核对
+      const hasSelfFk = (structFks.get(name) ?? []).some(
+        (fk) => edgeKey(fk.referencedTable) === edgeKey(name),
+      );
+      if (!sharedWriter && hasSelfFk && w.setForeignKeysEnabled) {
+        await w.setForeignKeysEnabled(false);
+        disabledSelfFk = true;
+      }
+
       // 先查目标表是否存在——有无表都不该「建表失败」：
       // 无表 -> 建表再写；有表 -> 按写入模式处理（结构冲突可开覆盖表结构选项）
       const exists = await w.tableExists(name);
@@ -354,25 +596,18 @@ export function startTransferTask(
       } else {
         await w.createTable(t, structFks.get(name));
       }
-      const keyType = await r.shardKey(name);
-      const keyCol = keyType ? (t.columns.find((c) => c.primaryKey) ?? t.columns[0]) : undefined;
-      const shardable =
-        keyType !== null &&
-        keyCol !== undefined &&
-        shardConcurrency > 1 &&
-        r.keyAt !== undefined &&
-        (prog.totalRows ?? 0) > batchSize * 2;
 
-      if (shardable && keyCol) {
-        const shards = await planShards(r, name, keyCol.name, prog.totalRows ?? 0);
+      if (prepared.shards && prepared.keyCol) {
+        const shards = [...prepared.shards];
         prog.shardsTotal = shards.length;
+        const keyColName = prepared.keyCol.name;
         const workers = Array.from({ length: Math.min(shardConcurrency, shards.length) }, async () => {
           for (;;) {
             const shard = shards.shift();
             if (shard === undefined || cancelled) return;
             try {
               // 返回值区分「完整跑完」与「取消中断」：后者不计入 shardsDone（表级不得标 done）
-              if (await runShard(r, w, t, keyCol.name, shard, prog)) prog.shardsDone += 1;
+              if (await runShard(r, w, t, keyColName, shard, prog)) prog.shardsDone += 1;
             } catch (e) {
               prog.shardsFailed += 1;
               failures.push({
@@ -386,18 +621,38 @@ export function startTransferTask(
         });
         await Promise.all(workers);
       } else {
-        // 顺序链：单分片 range 全序（含 keyset 链语义）；无分片键走 offset
+        // 顺序链：单列主键 range -> 复合主键 composite_keyset -> 无主键一致性快照流 -> offset 兜底
         prog.shardsTotal = 1;
         try {
-          const complete = keyType !== null && keyCol
-            ? await runShard(r, w, t, keyCol.name, { lo: null, hi: null }, prog)
-            : await runOffset(r, w, t, prog);
+          let complete: boolean;
+          if (prepared.keyType !== null && prepared.keyCol) {
+            complete = await runShard(r, w, t, prepared.keyCol.name, { lo: null, hi: null }, prog);
+          } else if (prepared.compositeKeyCols !== null) {
+            complete = await runCompositeKeyset(r, w, t, prepared.compositeKeyCols, prog);
+          } else if (r.readAllBatches !== undefined) {
+            complete = await runStreamSnapshot(r, w, t, prog);
+          } else {
+            complete = await runOffset(r, w, t, prog);
+          }
           if (complete) prog.shardsDone += 1;
         } catch (e) {
           prog.shardsFailed += 1;
           failures.push({ table: name, shard: -1, error: e instanceof Error ? e.message : String(e) });
         }
       }
+
+      if (disabledSelfFk && w.setForeignKeysEnabled) {
+        await w.setForeignKeysEnabled(true);
+        disabledSelfFk = false;
+        if (!cancelled && w.checkForeignKeys) {
+          const violations = await w.checkForeignKeys([name]);
+          for (const v of violations) {
+            prog.shardsFailed += 1;
+            failures.push({ table: name, shard: -1, error: `外键完整性校验失败: ${v}` });
+          }
+        }
+      }
+
       // 表级终态：分片未跑完（取消时 worker 提前退出）不得标 done——否则被误读为「已完整传输」
       const complete = prog.shardsDone + prog.shardsFailed >= prog.shardsTotal;
       // 自增序列起点校准（pg serial / mongo collMod validator）。失败仅记失败清单，不改变数据已完整的表级状态
@@ -422,8 +677,11 @@ export function startTransferTask(
       failures.push({ table: name, shard: -1, error: prog.error });
       emit({ type: 'table', status: 'failed', table: name, rows: prog.rows, totalRows: prog.totalRows });
     } finally {
+      if (disabledSelfFk && ownWriter?.setForeignKeysEnabled) {
+        await ownWriter.setForeignKeysEnabled(true).catch(() => {});
+      }
       await reader?.close().catch(() => {});
-      await writer?.close().catch(() => {});
+      await ownWriter?.close().catch(() => {});
     }
   }
 
@@ -436,8 +694,13 @@ export function startTransferTask(
   ): Promise<boolean> {
     for (let offset = 0; ; offset += batchSize) {
       if (cancelled) return false; // 取消中断：与「完整跑完」区分（表级 status 依赖此判定）
+      await maybeYield();
+      if (cancelled) return false;
       const rows = await reader.readBatch(t.name, { mode: 'offset', offset }, batchSize);
       if (rows.length === 0) return true;
+      if (cancelled) return false;
+      await maybeYield();
+      if (cancelled) return false;
       const written = await writer.writeBatch(t, rows);
       prog.rows += written;
       if (rows.length < batchSize) return true;
@@ -540,15 +803,22 @@ export function startTransferTask(
   // 无边场景与 mongo/redis 零开销直通现状路径。
 
   interface Gating {
-    plan: DependencyPlan;
-    /** 循环组成员 -> 所在组（整组删除用） */
-    cycleOf: Map<string, string[]>;
-    /** 选择集内的外键边（装载门控的依据） */
-    restricted: ForeignKeyEdge[];
+    /** 目标端依赖规划（用于删除/清空趟，若目标无既有外键则为 null） */
+    targetPlan: DependencyPlan | null;
+    /** 目标端循环组成员 -> 所在组（整组删除用） */
+    targetCycleOf: Map<string, string[]>;
+    /** 装载依赖规划（合并目标保留表外键 + 新建/覆盖表的源端外键，D3） */
+    loadPlan: DependencyPlan | null;
+    /** 装载期选择集内的外键边 */
+    loadRestricted: ForeignKeyEdge[];
+    /** 装载期循环组成员 -> 所在组 */
+    loadCycleOf: Map<string, string[]>;
     /** 规划/趟阶段专用的写端（趟结束后由主流程关闭） */
     writer: TransferWriter;
-    /** 规划期已终态失败的表（覆盖删除预检） */
+    /** 规划期已终态失败的表（覆盖删除预检 / 源端规划失败） */
     preFailed: Set<string>;
+    /** 多表预备完成的源表元数据与分片方案 */
+    preparedMap: Map<string, PreparedTable>;
   }
 
   /** 清空趟已清空的表（truncate 模式，runTable 跳过二次清空） */
@@ -577,29 +847,24 @@ export function startTransferTask(
   }
 
   /**
-   * 目标端外键图规划。仅多表且目标端存在选择集内的依赖边时返回门控；
-   * 目录查询失败/无边/单表都返回 null（退化为现状路径，与既有行为一致）。
-   * 预检在规划期完成：覆盖删除时，被「选择集之外」的表引用的目标表删除必然被
-   * 数据库拦截，提前给出可行动的明确提示并沿引用链向上传染。
+   * 双向外键依赖规划（D2 + D3）：
+   * - 删除/清空趟依据目标端现存外键（targetPlan）；
+   * - 装载趟在目标为空或覆盖建表时结合源端外键（loadPlan），确保父表先于子表创建并装载；
+   * - 破坏性操作前先预检源表可读性与分片规划（preparedMap），失败不改动旧表。
    */
   async function planGating(): Promise<Gating | null> {
     if (opts.tables.length <= 1) return null; // 单表无排序可言
     let writer: TransferWriter | null = null;
     try {
       writer = await createTransferWriter(target, opts.writeMode, dstLoc);
-      const rawEdges = (await writer.listForeignKeys?.()) ?? [];
-      if (rawEdges.length === 0) {
-        await writer.close().catch(() => {});
-        return null;
-      }
-      // 预检先于「选择集内无边」判定：选择集内无边但存在跨选择集引用时（父子表只有
-      // 一端被选中），覆盖删除同样必然失败，预检提示仍然成立（其余表走现状路径）
+      const targetRawEdges = (await writer.listForeignKeys?.()) ?? [];
+
       const preFailed = new Set<string>();
-      if (opts.overwriteStructure && target.meta.kind !== 'sqlite') {
+      if (targetRawEdges.length > 0 && opts.overwriteStructure && target.meta.kind !== 'sqlite') {
         // sqlite 不做删除预检：SQLite 对 DROP 的外键检查是数据相关的（子表无行时不报错）
         const selected = new Set(opts.tables.map((t) => edgeKey(t)));
         const blockedBy = new Map<string, Set<string>>();
-        for (const e of rawEdges) {
+        for (const e of targetRawEdges) {
           if (selected.has(edgeKey(e.table))) continue; // 选择集内子表会先删，不拦截
           const parent = opts.tables.find((t) => edgeKey(t) === edgeKey(e.referencedTable));
           if (parent === undefined) continue;
@@ -612,19 +877,19 @@ export function startTransferTask(
           failUpfront(parent, `目标表 ${parent} 被选择集之外的表 ${[...children].join('、')} 外键引用，覆盖删除会失败：请把引用表一并纳入传输，或先处理其外键约束`);
         }
       }
-      const restricted = restrictToSelection(opts.tables, rawEdges);
-      if (restricted.length === 0) {
-        await writer.close().catch(() => {});
-        return null;
+
+      const targetRestricted = restrictToSelection(opts.tables, targetRawEdges);
+      const targetPlan = targetRestricted.length > 0 ? planDependencies(opts.tables, targetRawEdges) : null;
+      const targetCycleOf = new Map<string, string[]>();
+      if (targetPlan) {
+        for (const group of targetPlan.cycleGroups) for (const m of group) targetCycleOf.set(m, group);
       }
-      const plan = planDependencies(opts.tables, rawEdges);
-      const cycleOf = new Map<string, string[]>();
-      for (const group of plan.cycleGroups) for (const m of group) cycleOf.set(m, group);
+
       // 沿引用链向上传染：选择集内的引用方被阻塞（不会被删除）时，它引用的父表同样删不掉
-      if (preFailed.size > 0) {
+      if (preFailed.size > 0 && targetRestricted.length > 0) {
         for (;;) {
           let grew = false;
-          for (const e of restricted) {
+          for (const e of targetRestricted) {
             if (!preFailed.has(edgeKey(e.table)) || preFailed.has(edgeKey(e.referencedTable))) continue;
             const parent = opts.tables.find((t) => edgeKey(t) === edgeKey(e.referencedTable));
             if (parent === undefined) continue;
@@ -635,7 +900,91 @@ export function startTransferTask(
           if (!grew) break;
         }
       }
-      return { plan, cycleOf, restricted, writer, preFailed };
+
+      // 读取源端外键并在破坏性操作前完成源端预检与分片规划（D2 + D3）
+      const preparedMap = new Map<string, PreparedTable>();
+      const sourceRawEdges: ForeignKeyEdge[] = [];
+      const targetExists = new Map<string, boolean>();
+      for (const name of opts.tables) {
+        if (preFailed.has(edgeKey(name))) continue;
+        try {
+          targetExists.set(name, await writer.tableExists(name));
+        } catch {
+          targetExists.set(name, false);
+        }
+      }
+
+      let srcReader: TransferReader | null = null;
+      try {
+        srcReader = await createTransferReader(source, srcLoc);
+        for (const name of opts.tables) {
+          if (cancelled) break;
+          if (preFailed.has(edgeKey(name))) continue;
+          const prog = tables.find((t) => t.name === name);
+          if (!prog) continue;
+          try {
+            const prep = await prepareTable(srcReader, name, prog);
+            preparedMap.set(name, prep);
+            const fks = structFks.get(name) ?? [];
+            for (const fk of fks) {
+              sourceRawEdges.push({
+                table: name,
+                referencedTable: fk.referencedTable,
+                name: fk.name,
+                columns: fk.columns,
+                referencedColumns: fk.referencedColumns,
+              });
+            }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e);
+            preFailed.add(edgeKey(name));
+            failUpfront(name, msg);
+          }
+        }
+      } catch {
+        // 源连接在此阶段失败时交由 runTable 逐表上报
+      } finally {
+        await srcReader?.close().catch(() => {});
+      }
+
+      // 装载依赖边：保留旧结构的目标表采用目标端外键，新建/覆盖建表的采用源端外键（D3）
+      const loadRawEdges: ForeignKeyEdge[] = [];
+      const keptOnTarget = new Set<string>(
+        opts.tables
+          .filter((n) => targetExists.get(n) === true && !opts.overwriteStructure)
+          .map((n) => edgeKey(n)),
+      );
+      for (const e of targetRawEdges) {
+        if (keptOnTarget.has(edgeKey(e.table))) loadRawEdges.push(e);
+      }
+      for (const e of sourceRawEdges) {
+        if (!keptOnTarget.has(edgeKey(e.table)) || target.meta.kind === 'sqlite') {
+          loadRawEdges.push(e);
+        }
+      }
+
+      const loadRestricted = restrictToSelection(opts.tables, loadRawEdges);
+      const loadPlan = loadRestricted.length > 0 ? planDependencies(opts.tables, loadRawEdges) : null;
+      const loadCycleOf = new Map<string, string[]>();
+      if (loadPlan) {
+        for (const group of loadPlan.cycleGroups) for (const m of group) loadCycleOf.set(m, group);
+      }
+
+      if (targetPlan === null && loadPlan === null) {
+        await writer.close().catch(() => {});
+        return null;
+      }
+
+      return {
+        targetPlan,
+        targetCycleOf,
+        loadPlan,
+        loadRestricted,
+        loadCycleOf,
+        writer,
+        preFailed,
+        preparedMap,
+      };
     } catch {
       // 规划失败（目录查询权限、驱动差异等）不阻断传输：退化为无门控路径
       await writer?.close().catch(() => {});
@@ -643,15 +992,15 @@ export function startTransferTask(
     }
   }
 
-  /** 删除趟（仅覆盖表结构）：按删除序（子表先行）整批删除，循环组走官方整组删除 */
+  /** 删除趟（仅覆盖表结构）：按目标端删除序（子表先行）整批删除，循环组走官方整组删除 */
   async function runDropPass(gate: Gating, failed: Set<string>): Promise<void> {
-    if (!opts.overwriteStructure) return;
+    if (!opts.overwriteStructure || gate.targetPlan === null) return;
     for (const k of gate.preFailed) failed.add(k);
     const dropped = new Set<string>();
-    for (const name of gate.plan.dropOrder) {
+    for (const name of gate.targetPlan.dropOrder) {
       if (cancelled) return;
       const key = edgeKey(name);
-      const group = gate.cycleOf.get(name);
+      const group = gate.targetCycleOf.get(name);
       if (group !== undefined && !failed.has(key) && group.some((m) => failed.has(edgeKey(m)))) {
         // 组内成员被预检阻塞：整组放弃删除，成员按已失败收口
         for (const m of group) {
@@ -681,11 +1030,19 @@ export function startTransferTask(
     }
   }
 
-  /** 清空趟（仅 truncate 模式）：按删除序（子表先行）整批清空，父表清空时引用它的
+  /** 清空趟（仅 truncate 模式）：按目标端删除序（子表先行）整批清空，父表清空时引用它的
    *  选择集内子表已先清空，DELETE/TRUNCATE 不再被子表数据拦截；表不存在或已被覆盖删除时直接跳过。 */
   async function runClearPass(gate: Gating, failed: Set<string>): Promise<void> {
-    if (opts.writeMode !== 'truncate' || opts.overwriteStructure || gate.writer.beforeLoad === undefined) return;
-    for (const name of gate.plan.dropOrder) {
+    if (
+      opts.writeMode !== 'truncate' ||
+      opts.overwriteStructure ||
+      gate.targetPlan === null ||
+      gate.writer.beforeLoad === undefined
+    ) {
+      return;
+    }
+    for (const k of gate.preFailed) failed.add(k);
+    for (const name of gate.targetPlan.dropOrder) {
       if (cancelled) return;
       if (failed.has(edgeKey(name))) continue;
       try {
@@ -700,26 +1057,100 @@ export function startTransferTask(
     }
   }
 
-  /** 装载趟（门控模式）：就绪队列 + 依赖门控——被引用表完成后引用它的表才开跑；
-   *  上游表无论成败都视为完成，规划期失败的表不参与排程；循环组成员照常装载但不参与门控。 */
-  async function runGatedLoad(gate: Gating, failed: Set<string>): Promise<void> {
-    const schedule = opts.tables.filter((n) => !failed.has(edgeKey(n)));
-    const inSchedule = new Set(schedule.map((n) => edgeKey(n)));
-    /** 表 -> 尚未完成的上游（被引用）表，键为 edgeKey 归一名 */
-    const waiting = new Map<string, Set<string>>();
-    for (const n of schedule) {
-      const deps = new Set<string>();
-      if (!gate.cycleOf.has(n)) {
-        for (const e of gate.restricted) {
-          if (edgeKey(e.table) === edgeKey(n) && inSchedule.has(edgeKey(e.referencedTable))) {
-            deps.add(edgeKey(e.referencedTable));
+  /** 循环外键组整组装载（D3）：支持外键开关的引擎（SQLite）关闭检查后整组创建并装载，结束后复开并跑 foreign_key_check */
+  async function runCycleGroup(group: string[], gate: Gating): Promise<void> {
+    let cycleWriter: TransferWriter | undefined;
+    let toggledFk = false;
+    try {
+      const probeWriter = await createTransferWriter(target, opts.writeMode, dstLoc);
+      if (probeWriter.setForeignKeysEnabled) {
+        cycleWriter = probeWriter;
+        await probeWriter.setForeignKeysEnabled(false);
+        toggledFk = true;
+      } else {
+        await probeWriter.close().catch(() => {});
+      }
+      for (const member of group) {
+        if (cancelled) break;
+        const prog = tables.find((t) => t.name === member);
+        if (prog !== undefined) {
+          await runTable(member, prog, cycleWriter, gate.preparedMap.get(member));
+        }
+      }
+      if (toggledFk && cycleWriter?.setForeignKeysEnabled) {
+        await cycleWriter.setForeignKeysEnabled(true);
+        toggledFk = false;
+        if (!cancelled && cycleWriter.checkForeignKeys) {
+          const violations = await cycleWriter.checkForeignKeys(group);
+          for (const v of violations) {
+            failures.push({ table: group.join(','), shard: -1, error: `循环外键完整性校验失败: ${v}` });
           }
         }
       }
-      waiting.set(n, deps);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      for (const member of group) {
+        const prog = tables.find((t) => t.name === member);
+        if (prog && (prog.status === 'pending' || prog.status === 'running')) {
+          prog.status = 'failed';
+          prog.error = msg;
+          failures.push({ table: member, shard: -1, error: msg });
+          emit({ type: 'table', status: 'failed', table: member, rows: prog.rows, totalRows: prog.totalRows });
+        }
+      }
+    } finally {
+      if (toggledFk && cycleWriter?.setForeignKeysEnabled) {
+        await cycleWriter.setForeignKeysEnabled(true).catch(() => {});
+      }
+      await cycleWriter?.close().catch(() => {});
     }
-    const ready: string[] = schedule.filter((n) => (waiting.get(n) as Set<string>).size === 0);
-    const remaining = new Set(schedule);
+  }
+
+  /** 装载趟（门控模式）：以单表或循环组为调度单元，父单元全部完成后子单元才进入就绪队列 */
+  async function runGatedLoad(gate: Gating, failed: Set<string>): Promise<void> {
+    for (const k of gate.preFailed) failed.add(k);
+    const schedule = opts.tables.filter((n) => !failed.has(edgeKey(n)));
+    const inSchedule = new Set(schedule.map((n) => edgeKey(n)));
+
+    interface LoadUnit {
+      id: string;
+      members: string[];
+      isCycle: boolean;
+    }
+
+    const units: LoadUnit[] = [];
+    const unitOfTable = new Map<string, string>();
+    const emittedCycles = new Set<string[]>();
+    for (const n of schedule) {
+      const group = gate.loadCycleOf.get(n);
+      if (group !== undefined) {
+        if (emittedCycles.has(group)) continue;
+        emittedCycles.add(group);
+        const activeMembers = group.filter((m) => inSchedule.has(edgeKey(m)));
+        if (activeMembers.length === 0) continue;
+        const id = `cycle:${activeMembers.map(edgeKey).join('|')}`;
+        units.push({ id, members: activeMembers, isCycle: activeMembers.length >= 2 });
+        for (const m of activeMembers) unitOfTable.set(edgeKey(m), id);
+      } else {
+        const id = `tbl:${edgeKey(n)}`;
+        units.push({ id, members: [n], isCycle: false });
+        unitOfTable.set(edgeKey(n), id);
+      }
+    }
+
+    const waiting = new Map<string, Set<string>>();
+    for (const u of units) waiting.set(u.id, new Set());
+    for (const e of gate.loadRestricted) {
+      const childUnit = unitOfTable.get(edgeKey(e.table));
+      const parentUnit = unitOfTable.get(edgeKey(e.referencedTable));
+      if (childUnit === undefined || parentUnit === undefined || childUnit === parentUnit) continue;
+      waiting.get(childUnit)?.add(parentUnit);
+    }
+
+    const unitById = new Map(units.map((u) => [u.id, u]));
+    const ready: LoadUnit[] = units.filter((u) => (waiting.get(u.id) as Set<string>).size === 0);
+    const remaining = new Set(units.map((u) => u.id));
+
     // 广播唤醒：worker 可同时多个空转睡眠，单槽唤醒句柄会被覆盖造成永久睡眠
     const sleepers: Array<() => void> = [];
     const sleep = (): Promise<void> =>
@@ -731,20 +1162,30 @@ export function startTransferTask(
     };
     wakeScheduler = notifyAll;
     const workers = Array.from(
-      { length: Math.min(tableConcurrency, Math.max(schedule.length, 1)) },
+      { length: Math.min(tableConcurrency, Math.max(units.length, 1)) },
       async () => {
         for (;;) {
           if (cancelled || remaining.size === 0) return;
-          const name = ready.shift();
-          if (name === undefined) {
+          const unit = ready.shift();
+          if (unit === undefined) {
             await sleep();
             continue;
           }
-          const prog = tables.find((t) => t.name === name);
-          if (prog !== undefined) await runTable(name, prog);
-          remaining.delete(name);
-          for (const [n, deps] of waiting) {
-            if (deps.delete(edgeKey(name)) && deps.size === 0) ready.push(n);
+          if (unit.isCycle) {
+            await runCycleGroup(unit.members, gate);
+          } else {
+            const name = unit.members[0]!;
+            const prog = tables.find((t) => t.name === name);
+            if (prog !== undefined) {
+              await runTable(name, prog, undefined, gate.preparedMap.get(name));
+            }
+          }
+          remaining.delete(unit.id);
+          for (const [uid, deps] of waiting) {
+            if (deps.delete(unit.id) && deps.size === 0) {
+              const nextUnit = unitById.get(uid);
+              if (nextUnit) ready.push(nextUnit);
+            }
           }
           notifyAll();
         }
@@ -759,18 +1200,54 @@ export function startTransferTask(
     }
   }
 
-  // 主流程：先发出 start 事件，再做目标端依赖规划，无边/规划失败走现状 FIFO 路径，
+  /** 装载结束后的目标端外键核对（SQLite PRAGMA foreign_key_check，D3） */
+  async function runPostLoadForeignKeyCheck(): Promise<void> {
+    if (cancelled || structFks.size === 0) return;
+    if (target.meta.kind !== 'sqlite') return;
+    const loadedTables = tables.filter((t) => t.status === 'done').map((t) => t.name);
+    if (loadedTables.length === 0) return;
+    let w: TransferWriter | undefined;
+    try {
+      w = await createTransferWriter(target, opts.writeMode, dstLoc);
+      if (!w.checkForeignKeys) return;
+      const violations = await w.checkForeignKeys(loadedTables);
+      for (const v of violations) {
+        failures.push({ table: '*', shard: -1, error: `外键完整性校验失败: ${v}` });
+      }
+    } catch {
+      // ignore check errors on non-sqlite / closed targets
+    } finally {
+      await w?.close().catch(() => {});
+    }
+  }
+
+  // 主流程：先做 D1 同源校验并发出 start 事件，再做目标/源端双向依赖规划，
   // 有边走「删除趟 -> 清空趟 -> 门控装载趟」；表内分片并行仍在 runTable 内部
   void Promise.resolve().then(async () => {
     emit({ type: 'start', status: 'running', tables: tables.map((t) => ({ ...t })) });
+    try {
+      assertDistinctTransferTarget(source, target, {
+        sourceDatabase: opts.sourceDatabase,
+        sourceSchema: opts.sourceSchema,
+        targetDatabase: opts.targetDatabase,
+        targetSchema: opts.targetSchema,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      for (const name of opts.tables) failUpfront(name, msg);
+      finish();
+      return;
+    }
+
     const gate = await planGating();
     if (gate === null) {
       await runUngated();
       await runStructurePass();
+      await runPostLoadForeignKeyCheck();
       finish();
       return;
     }
-    const failed = new Set<string>();
+    const failed = new Set<string>(gate.preFailed);
     try {
       try {
         await runDropPass(gate, failed);
@@ -778,8 +1255,13 @@ export function startTransferTask(
       } finally {
         await gate.writer.close().catch(() => {});
       }
-      await runGatedLoad(gate, failed);
+      if (gate.loadPlan !== null) {
+        await runGatedLoad(gate, failed);
+      } else {
+        await runUngated(gate.preparedMap);
+      }
       await runStructurePass();
+      await runPostLoadForeignKeyCheck();
       finish();
     } catch (e) {
       cancelled = true;
@@ -795,7 +1277,7 @@ export function startTransferTask(
   });
 
   /** 无门控路径：表级 worker 池按输入序 FIFO */
-  async function runUngated(): Promise<void> {
+  async function runUngated(preparedMap?: Map<string, PreparedTable>): Promise<void> {
     const queue = [...opts.tables];
     const workers = Array.from({ length: Math.min(tableConcurrency, Math.max(queue.length, 1)) }, async () => {
       for (;;) {
@@ -804,7 +1286,7 @@ export function startTransferTask(
         const prog = tables.find((t) => t.name === name);
         if (prog === undefined) continue;
         if (prog.status !== 'pending') continue; // 规划期预检已收口的表不再重跑
-        await runTable(name, prog);
+        await runTable(name, prog, undefined, preparedMap?.get(name));
       }
     });
     try {

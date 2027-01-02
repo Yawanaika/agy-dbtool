@@ -24,7 +24,9 @@ import {
   clampLimit,
   clampOffset,
   DEFAULT_SQL_QUERY_MAX_ROWS,
+  disambiguateColumns,
   escapeLikePattern,
+  findDuplicateColumnNames,
   humanize,
   normalizeCell,
   quoteIdent,
@@ -36,13 +38,16 @@ import { lexSql } from '../../guard/index.js';
 interface SqliteStatement {
   /** node:sqlite 需 Node ≥ 22.16.0 才有（22.13–22.15 可加载但无此方法），取列名走 stmtColumns */
   columns?(): { name: string }[];
-  all(...params: unknown[]): Record<string, unknown>[];
-  iterate?(...params: unknown[]): IterableIterator<Record<string, unknown>>;
+  all(...params: unknown[]): unknown[];
+  iterate?(...params: unknown[]): IterableIterator<unknown>;
   get(...params: unknown[]): Record<string, unknown> | undefined;
   run(...params: unknown[]): { changes?: number | bigint };
   /** bigint 读取开关：node:sqlite 为 setReadBigInts，better-sqlite3 为 safeIntegers（按驱动可选） */
   setReadBigInts?(on: boolean): void;
   safeIntegers?(on: boolean): void;
+  /** 数组行开关：按列位置返回数组，保留同名列原始值（node:sqlite 为 setReturnArrays，better-sqlite3 为 raw） */
+  setReturnArrays?(on: boolean): void;
+  raw?(on?: boolean): SqliteStatement;
 }
 export interface SqliteDatabase {
   prepare(sql: string): SqliteStatement;
@@ -177,10 +182,45 @@ function enableBigInts(stmt: SqliteStatement): void {
   stmt.safeIntegers?.(true);
 }
 
-function toQueryResult(raw: Record<string, unknown>[], columns: string[], truncated = false): QueryResult {
+/**
+ * 启用驱动数组行模式（仅当同时具备 stmt.columns() 可获取位置列名时启用），
+ * 避免同名列在对象行中互相覆盖。
+ */
+function enableArrayMode(stmt: SqliteStatement): boolean {
+  if (typeof stmt.columns !== 'function') return false;
+  if (typeof stmt.setReturnArrays === 'function') {
+    stmt.setReturnArrays(true);
+    return true;
+  }
+  if (typeof stmt.raw === 'function') {
+    stmt.raw(true);
+    return true;
+  }
+  return false;
+}
+
+function toQueryResult(
+  raw: unknown[],
+  rawNames: string[],
+  truncated = false,
+  arrayMode = false,
+): QueryResult {
+  if (!arrayMode && raw.length > 0 && !Array.isArray(raw[0])) {
+    const dups = findDuplicateColumnNames(rawNames);
+    if (dups.length > 0) {
+      throw new Error(
+        `当前 SQLite 驱动不支持按列位置返回数组行，存在同名结果列冲突（${dups.join(', ')}）：请为重复列指定明确别名（AS ...）或升级 Node/驱动`,
+      );
+    }
+  }
+  const columns = disambiguateColumns(rawNames);
   return {
     columns,
-    rows: raw.map((r) => columns.map((c) => normalizeCell(r[c]))),
+    rows: raw.map((r) =>
+      Array.isArray(r)
+        ? (r as unknown[]).map((v) => normalizeCell(v))
+        : rawNames.map((c) => normalizeCell((r as Record<string, unknown>)[c])),
+    ),
     rowCount: raw.length,
     ...(truncated ? { truncated: true } : {}),
   };
@@ -190,10 +230,12 @@ function toQueryResult(raw: Record<string, unknown>[], columns: string[], trunca
  * 取 SELECT 列名。stmt.columns() 在 node:sqlite 需 Node ≥ 22.16.0，
  * 旧版本回退到结果首行的 keys；空结果集返回空列头。
  */
-export function stmtColumns(stmt: SqliteStatement, raw: Record<string, unknown>[]): string[] {
+export function stmtColumns(stmt: SqliteStatement, raw: unknown[]): string[] {
   if (typeof stmt.columns === 'function') return stmt.columns().map((c) => c.name);
   const first = raw[0];
-  return first ? Object.keys(first) : [];
+  return first && typeof first === 'object' && !Array.isArray(first)
+    ? Object.keys(first as Record<string, unknown>)
+    : [];
 }
 
 /** 内容搜索谓词（countRows/searchRows 共用）：全部列 CAST AS TEXT 后 LIKE。
@@ -269,10 +311,11 @@ export async function createSqliteAdapter(
       humanize('sqlite 查询失败', async () => {
         const stmt = db.prepare(sql);
         enableBigInts(stmt);
+        const arrayMode = enableArrayMode(stmt);
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
         const bindParams = params ?? [];
         if (maxRows > 0 && typeof stmt.iterate === 'function') {
-          const raw: Record<string, unknown>[] = [];
+          const raw: unknown[] = [];
           let truncated = false;
           for (const row of stmt.iterate(...bindParams)) {
             if (raw.length >= maxRows) {
@@ -281,12 +324,12 @@ export async function createSqliteAdapter(
             }
             raw.push(row);
           }
-          return toQueryResult(raw, stmtColumns(stmt, raw), truncated);
+          return toQueryResult(raw, stmtColumns(stmt, raw), truncated, arrayMode);
         }
-        const all = stmt.all(...bindParams) as Record<string, unknown>[];
+        const all = stmt.all(...bindParams);
         const truncated = maxRows > 0 && all.length > maxRows;
         const raw = truncated ? all.slice(0, maxRows) : all;
-        return toQueryResult(raw, stmtColumns(stmt, raw), truncated);
+        return toQueryResult(raw, stmtColumns(stmt, raw), truncated, arrayMode);
       }),
 
     execute: (statement, params) =>
@@ -302,6 +345,7 @@ export async function createSqliteAdapter(
           };
         }
         const stmt = db.prepare(statement);
+        enableBigInts(stmt);
         const info = stmt.run(...bindParams);
         const n = Number(info.changes);
         return {
@@ -355,8 +399,9 @@ export async function createSqliteAdapter(
         const off = clampOffset(offset);
         const stmt = db.prepare(`SELECT * FROM ${tbl} LIMIT ? OFFSET ?`);
         enableBigInts(stmt);
-        const raw = stmt.all(lim, off) as Record<string, unknown>[];
-        return toQueryResult(raw, stmtColumns(stmt, raw));
+        const arrayMode = enableArrayMode(stmt);
+        const raw = stmt.all(lim, off);
+        return toQueryResult(raw, stmtColumns(stmt, raw), false, arrayMode);
       }),
 
     countRows: (table, _database, search, filters, logic, logics) =>
@@ -392,12 +437,13 @@ export async function createSqliteAdapter(
           `SELECT * FROM ${tbl} WHERE ${sqliteSearchWhere(cols)} LIMIT ? OFFSET ?`,
         );
         enableBigInts(stmt);
+        const arrayMode = enableArrayMode(stmt);
         const raw = stmt.all(
           ...cols.map(() => '%' + escapeLikePattern(keyword) + '%'),
           lim,
           off,
-        ) as Record<string, unknown>[];
-        return toQueryResult(raw, stmtColumns(stmt, raw));
+        );
+        return toQueryResult(raw, stmtColumns(stmt, raw), false, arrayMode);
       }),
 
     filterRows: (table, filters, logic, limit, _database, offset, logics) =>
@@ -410,8 +456,9 @@ export async function createSqliteAdapter(
         const { where, params } = buildFilterWhereSql(conds, logic, sqliteFilterDialect, logics);
         const stmt = db.prepare(`SELECT * FROM ${tbl} WHERE ${where} LIMIT ? OFFSET ?`);
         enableBigInts(stmt);
-        const raw = stmt.all(...params, lim, off) as Record<string, unknown>[];
-        return toQueryResult(raw, stmtColumns(stmt, raw));
+        const arrayMode = enableArrayMode(stmt);
+        const raw = stmt.all(...params, lim, off);
+        return toQueryResult(raw, stmtColumns(stmt, raw), false, arrayMode);
       }),
 
     close: () =>

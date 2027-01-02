@@ -284,10 +284,11 @@ export function createMongoTransferReader(raw: MongoRaw): TransferReader {
           .toArray()) as Record<string, unknown>[];
         return docs.map((doc) => t.columns.map((c) => bsonToCell(ownValue(doc, c.name), c.midType, M)));
       }
+      const offset = cursor.mode === 'offset' ? cursor.offset : 0;
       const docs = (await coll
         .find({})
         .sort({ _id: 1 })
-        .skip(cursor.offset)
+        .skip(offset)
         .limit(limit)
         .toArray()) as Record<string, unknown>[];
       return docs.map((doc) => t.columns.map((c) => bsonToCell(ownValue(doc, c.name), c.midType, M)));

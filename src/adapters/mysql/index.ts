@@ -30,7 +30,9 @@ import {
   clampOffset,
   DEFAULT_SQL_QUERY_MAX_ROWS,
   DEFAULT_SQL_QUERY_TIMEOUT_MS,
+  disambiguateColumns,
   escapeLikePattern,
+  findDuplicateColumnNames,
   humanize,
   isStaleSocketError,
   normalizeCell,
@@ -39,7 +41,7 @@ import {
 } from '../sql-shared/common.js';
 import { bareLikeDialect, buildFilterWhereSql, parseBrowseFilters } from '../sql-shared/filters.js';
 import type { TxHandle } from '../sql-shared/pg-like.js';
-import { sqlHead } from '../../guard/index.js';
+import { classifyStatement, lexSql, sqlHead } from '../../guard/index.js';
 
 /** ro 模式下 query 允许的读语句首词白名单（支持 CTE WITH，禁用 USE 防止污染连接池） */
 const MYSQL_RO_READ_HEADS: ReadonlySet<string> = new Set([
@@ -268,16 +270,130 @@ export async function createMysqlAdapter(
     }
   };
 
-  function toQueryResult(rows: RowDataPacket[], fields: FieldPacket[], maxRows?: number): QueryResult {
-    const columns = fields.map((f) => String(f.name));
-    const truncated = maxRows !== undefined && maxRows > 0 && rows.length > maxRows;
-    const slice = truncated ? rows.slice(0, maxRows) : rows;
+  function toQueryResult(
+    rows: unknown[],
+    fields: FieldPacket[] | undefined,
+    maxRows?: number,
+    preTruncated = false,
+  ): QueryResult {
+    const rawNames = (fields ?? []).map((f) => String(f.name));
+    const truncated = preTruncated || (maxRows !== undefined && maxRows > 0 && rows.length > maxRows);
+    const slice = maxRows !== undefined && maxRows > 0 && rows.length > maxRows ? rows.slice(0, maxRows) : rows;
+    if (slice.length > 0 && !Array.isArray(slice[0])) {
+      const dups = findDuplicateColumnNames(rawNames);
+      if (dups.length > 0) {
+        throw new Error(
+          `当前 MySQL 驱动未按数组行模式返回结果，存在同名结果列冲突（${dups.join(', ')}）：请为重复列指定明确别名（AS ...）`,
+        );
+      }
+    }
+    const columns = disambiguateColumns(rawNames);
     return {
       columns,
-      rows: slice.map((r) => columns.map((c) => normalizeCell(r[c]))),
+      rows: slice.map((r) =>
+        Array.isArray(r)
+          ? (r as unknown[]).map((v) => normalizeCell(v))
+          : rawNames.map((c) => normalizeCell((r as Record<string, unknown>)[c])),
+      ),
       rowCount: slice.length,
       ...(truncated ? { truncated: true } : {}),
     };
+  }
+
+  interface MysqlCallbackCommand {
+    on(event: 'fields', cb: (fields: FieldPacket[]) => void): MysqlCallbackCommand;
+    on(event: 'result', cb: (row: unknown) => void): MysqlCallbackCommand;
+    on(event: 'error', cb: (err: unknown) => void): MysqlCallbackCommand;
+    on(event: 'end', cb: () => void): MysqlCallbackCommand;
+  }
+
+  interface MysqlRawCallbackConn {
+    query?: (opts: {
+      sql: string;
+      values?: unknown[];
+      rowsAsArray?: boolean;
+      timeout?: number;
+    }) => MysqlCallbackCommand;
+    destroy?: () => void;
+  }
+
+  /**
+   * 纯读查询按流式事件消费至多 maxRows + 1 行，避免百万行结果被驱动整批缓存到内存后再切片。
+   * 仅当底层 mysql2 连接暴露回调式流接口时启用；未暴露时（如精简 mock 池）返回 null 交由标准路径执行。
+   */
+  async function runBoundedStreamQuery(
+    conn: PoolConnection,
+    sql: string,
+    params: unknown[],
+    timeout: number,
+    maxRows: number,
+    allowDestroyOnTruncate: boolean,
+  ): Promise<{ result: QueryResult; destroyed: boolean } | null> {
+    const rawConn = (conn as unknown as { connection?: MysqlRawCallbackConn }).connection;
+    if (!rawConn || typeof rawConn.query !== 'function') return null;
+
+    return await new Promise<{ result: QueryResult; destroyed: boolean }>((resolve, reject) => {
+      const collected: unknown[] = [];
+      let capturedFields: FieldPacket[] = [];
+      let truncated = false;
+      let settled = false;
+
+      const cmd = rawConn.query!({
+        sql,
+        values: params,
+        rowsAsArray: true,
+        timeout,
+      });
+
+      cmd.on('fields', (f) => {
+        if (Array.isArray(f)) capturedFields = f;
+      });
+      cmd.on('result', (row) => {
+        if (settled) return;
+        // ResultSetHeader（非数组且非普通数据行，如 OK 包）跳过
+        if (!Array.isArray(row) && row && typeof row === 'object' && 'affectedRows' in row && capturedFields.length === 0) {
+          return;
+        }
+        if (truncated) return;
+        if (collected.length < maxRows) {
+          collected.push(row);
+          return;
+        }
+        // 已收满 maxRows 行且确认存在第 maxRows + 1 行：立即标记截断并早停
+        truncated = true;
+        if (allowDestroyOnTruncate) {
+          settled = true;
+          try {
+            if (typeof (conn as unknown as { destroy?: () => void }).destroy === 'function') {
+              (conn as unknown as { destroy: () => void }).destroy();
+            } else {
+              rawConn.destroy?.();
+            }
+          } catch {
+            // ignore destroy error after result is already complete
+          }
+          try {
+            resolve({ result: toQueryResult(collected, capturedFields, maxRows, true), destroyed: true });
+          } catch (err) {
+            reject(err);
+          }
+        }
+      });
+      cmd.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+      cmd.on('end', () => {
+        if (settled) return;
+        settled = true;
+        try {
+          resolve({ result: toQueryResult(collected, capturedFields, maxRows, truncated), destroyed: false });
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
   }
 
   /** LIKE 模式：通配符/转义符字面化（ESCAPE '#'）后 %…% 包裹（关键字本体走绑定） */
@@ -371,13 +487,44 @@ export async function createMysqlAdapter(
         // 跨库请求路由到该库自己的池（白名单校验在前，拒绝发生在建池之前；
         // 缺省判断用 != null：空串等非法值必须进 assertIdent 被拒，不能落回主池）
         const timeout = queryOpts?.timeoutMs ?? DEFAULT_SQL_QUERY_TIMEOUT_MS;
-        const canRetry = !txConn && MYSQL_RO_READ_HEADS.has(head);
-        const [rows, fields] = canRetry
-          ? await runRead(database, (p) => p.query({ sql, timeout }, params ?? []))
-          : await targetFor(database).query({ sql, timeout }, params ?? []);
-        if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
         const maxRows = queryOpts?.maxRows ?? DEFAULT_SQL_QUERY_MAX_ROWS;
-        return toQueryResult(rows as RowDataPacket[], fields, maxRows);
+        const bindParams = params ?? [];
+        const canRetry = !txConn && MYSQL_RO_READ_HEADS.has(head);
+        const isPureRead =
+          MYSQL_RO_READ_HEADS.has(head) &&
+          !lexSql(sql, 'mysql').hasMultiStatement &&
+          !classifyStatement('mysql', sql, 'query').mutates;
+
+        if (maxRows > 0 && isPureRead) {
+          if (txConn) {
+            const streamed = await runBoundedStreamQuery(txConn, sql, bindParams, timeout, maxRows, false);
+            if (streamed !== null) return streamed.result;
+          } else {
+            const execBounded = async (p: Pool): Promise<QueryResult | null> => {
+              if (typeof p.getConnection !== 'function') return null;
+              const conn = await p.getConnection();
+              let destroyed = false;
+              try {
+                const streamed = await runBoundedStreamQuery(conn, sql, bindParams, timeout, maxRows, true);
+                if (streamed === null) return null;
+                destroyed = streamed.destroyed;
+                return streamed.result;
+              } finally {
+                if (!destroyed) conn.release();
+              }
+            };
+            const streamed = canRetry
+              ? await runRead(database, execBounded)
+              : await execBounded(targetFor(database) as Pool);
+            if (streamed !== null) return streamed;
+          }
+        }
+
+        const [rows, fields] = canRetry
+          ? await runRead(database, (p) => p.query({ sql, timeout, rowsAsArray: true }, bindParams))
+          : await targetFor(database).query({ sql, timeout, rowsAsArray: true }, bindParams);
+        if (!Array.isArray(rows)) return { columns: [], rows: [], rowCount: 0 };
+        return toQueryResult(rows as unknown[], fields, maxRows);
       }),
 
     execute: (statement, params, database, execOpts?: QueryExecOptions) =>

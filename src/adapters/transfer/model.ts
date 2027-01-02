@@ -46,6 +46,8 @@ export interface TransferColumn {
   sourceType?: string;
   nullable: boolean;
   primaryKey: boolean;
+  /** 主键列序号（1-based，复合主键保持声明序） */
+  primaryKeyOrder?: number;
   /** 自增列（目标端 afterLoad 重置序列起点用） */
   autoIncrement?: boolean;
   /** string 的长度上限 / decimal 的精度 */
@@ -89,11 +91,12 @@ export interface TransferForeignKey {
   onUpdate?: string;
 }
 
-/** 游标形态：keyset 链式批读（顺序模式）/ offset 全序（无分片键降级）/
+/** 游标形态：keyset 链式批读（顺序模式）/ composite_keyset 复合主键游标 / offset 全序（降级）/
  *  range 区间（分片并行：hi 端恒开区间；loInclusive=true 为 k>=lo（分片首批），
  *  false 为 k>lo（批间链式），lo 为 null 表示区间左端开放） */
 export type TransferCursor =
   | { mode: 'keyset'; column: string; after: TransferCell | null }
+  | { mode: 'composite_keyset'; columns: string[]; after: TransferCell[] | null }
   | { mode: 'offset'; offset: number }
   | { mode: 'range'; column: string; lo: TransferCell | null; loInclusive: boolean; hi: TransferCell | null };
 
@@ -120,6 +123,21 @@ export interface TransferReader {
   /** ORDER BY column 起第 offset 行的键值（越界返回 null）——分片切块探测用；
    *  未实现则该源不支持分片并行（编排层回退 keyset 链）。 */
   keyAt?(table: string, column: string, offset: number): Promise<TransferCell | null>;
+  /** O(1) 索引范围查询 MIN/MAX 键值——用于数值主键快速均匀分片（DP1） */
+  keyRange?(table: string, column: string): Promise<{ min: TransferCell; max: TransferCell } | null>;
+  /** 单次有序扫描批量采样全部目标偏移处的分片边界键（替代 N 次串行 OFFSET 查询，DP1） */
+  sampleShardBounds?(
+    table: string,
+    column: string,
+    offsets: number[],
+    isCancelled?: () => boolean,
+  ): Promise<TransferCell[]>;
+  /** 无可用主键表的一致性快照流式扫描（单快照游标连续分批，避免无序 OFFSET 重读/漏读，D9） */
+  readAllBatches?(
+    table: string,
+    batchSize: number,
+    isCancelled?: () => boolean,
+  ): AsyncIterable<TransferRow[]>;
   close(): Promise<void>;
 }
 
@@ -133,6 +151,10 @@ export interface TransferWriter {
    *  PG 官方单语句多表 DROP、MySQL 官方 FOREIGN_KEY_CHECKS=0 窗口、
    *  SQLite 官方 foreign_keys=OFF 窗口） */
   dropTables?(names: string[]): Promise<void>;
+  /** 建表内联外键引擎（SQLite）循环依赖装载窗口：临时开关外键约束检查 */
+  setForeignKeysEnabled?(enabled: boolean): Promise<void>;
+  /** 外键完整性校验（如 SQLite PRAGMA foreign_key_check），返回违规说明列表 */
+  checkForeignKeys?(tables?: string[]): Promise<string[]>;
   /** 按中间模型建表（已存在时抛错，由编排层决定覆盖策略）。foreignKeys 为源端出向
    *  外键定义，仅支持「建表内联」的 kind（SQLite 无 ALTER ADD CONSTRAINT）在创建时使用，
    *  其余 kind 忽略、统一走装载后的 createForeignKey */

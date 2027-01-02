@@ -2,6 +2,22 @@
 
 All notable changes to `agy-dbtool` are documented in this file.
 
+## [1.2.5] - 2027-01-03
+
+### Fixed
+- **Same-Target Transfer Guard (D1)**: Block transfers where source and target resolve to the same SQLite database file (canonical path + `(dev, ino)` across aliases, symlinks, hard links, and shared memory) or identical network `(host, port, database, schema)` endpoint before issuing confirmation challenges or opening target connections, while preserving valid same-server cross-database and cross-schema transfers.
+- **SQLite BigInt Primary Keys & Pre-Destructive Validation (D2)**: Enable `setReadBigInts(true)` on SQLite `keyAt`, `writeBatch`, and `execute` statements to prevent `> 2^53` `INTEGER PRIMARY KEY` overflow; run source metadata, shard planning, and readability probing in `prepareTable()` before any destructive target `dropTable` or `beforeLoad`.
+- **Foreign-Key Transfer Ordering & Cycles (D3)**: Separate `targetPlan` (drop/clear order from target FKs) from `loadPlan` (combined kept-target and source FKs) so parent tables load before children even on empty targets; toggle SQLite `PRAGMA foreign_keys` across cyclic/self-FK groups and run post-load `PRAGMA foreign_key_check`.
+- **Duplicate Column Fidelity (D4)**: Preserve positional column values via `setReturnArrays(true)` / `raw(true)` in SQLite and `rowsAsArray: true` in MySQL with shared column disambiguation (`id`, `id (2)`), and throw explicit errors if a legacy object-row driver returns duplicate column names.
+- **Adapter Cache Generation Guard & Transfer Retention (D5, D6)**: Guard `adapterCache` deletion and `maybeEvictAdapter` by adapter generation so stale errors cannot evict or close newly replaced pools; track explicit `expiresAt` timestamps on `transferTasks` so short-lived completed/failed tasks remain readable by `transferProgress`.
+- **Transfer Cancellation, Composite Keysets & Consistent Snapshots (D8, D9)**: Add 4 ms macrotask yield slicing (`setTimeout(0)`) and cancellation checkpoints across transfer loops and shard planning; add `composite_keyset` pagination for multi-column PKs, deterministic `ORDER BY` offset fallbacks, and consistent-snapshot streaming (`readAllBatches`) for SQLite, PostgreSQL, and MySQL.
+- **MCP App UI (D7)**: Pin `projectPath` at edit time in `TransferPanel` (`createProjectConfigSaver`), flush pending debounced saves to the originating project on project switch/unmount, remove React state-updater side effects, and key `<TransferPanel>` by `state.projectPath`.
+
+### Performance & Shared Core
+- **Shared Core (`agy-plugin-kit` ^1.2.6)**: Upgrade `agy-plugin-kit` dependency to `^1.2.6` (CLI signal/fallback hardening, cross-process state locking, short-`staleMs` lock protection, byte-bounded JSON truncation, and `ProjectConfigStore` caching).
+- **Shard Planning & Bounded Query Streaming (DP1, DP2)**: Use O(1) `MIN`/`MAX` sharding for dense integer PKs and single-scan `sampleShardBounds` instead of 31 sequential `OFFSET` queries; bound MySQL pure-read streaming to `maxRows + 1` (destroying truncated sockets outside transactions) and use native PostgreSQL extended-protocol `Execute(portal, maxRows + 1)` with portal close/sync.
+- **Tests**: Add `tests/audit-20270102.spec.ts` covering D1–D9, DP1, and DP2 (84 tests total).
+
 ## [1.2.4] - 2026-12-31
 
 ### Fixed

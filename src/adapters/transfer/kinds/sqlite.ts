@@ -87,7 +87,8 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
     const pkCount = raw.filter((r) => Number(r.pk) > 0).length;
     const columns: TransferColumn[] = raw.map((r): TransferColumn => {
       const declared = String(r.type ?? '');
-      const isPk = Number(r.pk) > 0;
+      const pkOrd = Number(r.pk);
+      const isPk = pkOrd > 0;
       const midType = declaredToMid(declared);
       // string 的声明长度（VARCHAR(N)/CHAR(N)）-> 目标端按 N 建列，避免默认 255 截断
       const declaredLen = /\((\d+)\)/.exec(declared);
@@ -97,6 +98,7 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
         sourceType: declared,
         nullable: Number(r.notnull) === 0 && !isPk,
         primaryKey: isPk,
+        ...(isPk ? { primaryKeyOrder: pkOrd } : {}),
         // 单列整型主键 = rowid 别名，天然自增（WITHOUT ROWID 表误标无害：sqlite 写端不用该标记）
         autoIncrement: isPk && pkCount === 1 && midType === 'bigint',
         ...(midType === 'string' && declaredLen ? { length: Number(declaredLen[1]) } : {}),
@@ -219,6 +221,23 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
             : (stmt.all(cursor.after, limit) as Record<string, unknown>[]);
         return raw.map((r) => t.columns.map((c) => r[c.name] ?? null) as TransferRow);
       }
+      if (cursor.mode === 'composite_keyset') {
+        const keyCols = cursor.columns.map((c) => quoteIdent(assertIdent(c, '复合主键列')));
+        const orderBy = keyCols.join(', ');
+        if (cursor.after === null) {
+          stmt = statementFor(db, `SELECT ${cols} FROM ${tbl} ORDER BY ${orderBy} LIMIT ?`);
+          const raw = stmt.all(limit) as Record<string, unknown>[];
+          return raw.map((r) => t.columns.map((c) => r[c.name] ?? null) as TransferRow);
+        }
+        const placeholders = keyCols.map(() => '?').join(', ');
+        const binds = cursor.after.map((v) => (typeof v === 'boolean' ? (v ? 1 : 0) : v));
+        stmt = statementFor(
+          db,
+          `SELECT ${cols} FROM ${tbl} WHERE (${orderBy}) > (${placeholders}) ORDER BY ${orderBy} LIMIT ?`,
+        );
+        const raw = stmt.all(...binds, limit) as Record<string, unknown>[];
+        return raw.map((r) => t.columns.map((c) => r[c.name] ?? null) as TransferRow);
+      }
       if (cursor.mode === 'range') {
         const key = quoteIdent(cursor.column);
         const conds: string[] = [];
@@ -236,7 +255,8 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
         const raw = stmt.all(...binds, limit) as Record<string, unknown>[];
         return raw.map((r) => t.columns.map((c) => r[c.name] ?? null) as TransferRow);
       }
-      stmt = statementFor(db, `SELECT ${cols} FROM ${tbl} LIMIT ? OFFSET ?`);
+      // 无主键 OFFSET 降级也强制确定性排序（全列序）
+      stmt = statementFor(db, `SELECT ${cols} FROM ${tbl} ORDER BY ${cols} LIMIT ? OFFSET ?`);
       const raw = stmt.all(limit, cursor.offset) as Record<string, unknown>[];
       return raw.map((r) => t.columns.map((c) => r[c.name] ?? null) as TransferRow);
     },
@@ -244,10 +264,92 @@ export function createSqliteTransferReader(db: SqliteDatabase): TransferReader {
     keyAt: async (table, column, offset) => {
       const tbl = quoteIdent(assertIdent(table, '表名'));
       const key = quoteIdent(assertIdent(column, '分片键'));
-      const rows = db
-        .prepare(`SELECT ${key} AS k FROM ${tbl} ORDER BY ${key} LIMIT 1 OFFSET ?`)
-        .all(offset) as Record<string, unknown>[];
+      // 走 statementFor 开启 BigInt 保真（D2：大整数主键 > 2^53 不再因 Number 溢出报错）
+      const rows = statementFor(
+        db,
+        `SELECT ${key} AS k FROM ${tbl} ORDER BY ${key} LIMIT 1 OFFSET ?`,
+      ).all(offset) as Record<string, unknown>[];
       return (rows[0]?.k ?? null) as TransferCell | null;
+    },
+
+    keyRange: async (table, column) => {
+      const tbl = quoteIdent(assertIdent(table, '表名'));
+      const key = quoteIdent(assertIdent(column, '分片键'));
+      const row = statementFor(db, `SELECT MIN(${key}) AS lo, MAX(${key}) AS hi FROM ${tbl}`).get() as
+        | Record<string, unknown>
+        | undefined;
+      if (!row || row.lo == null || row.hi == null) return null;
+      return { min: row.lo as TransferCell, max: row.hi as TransferCell };
+    },
+
+    sampleShardBounds: async (table, column, offsets, isCancelled) => {
+      if (offsets.length === 0) return [];
+      const tbl = quoteIdent(assertIdent(table, '表名'));
+      const key = quoteIdent(assertIdent(column, '分片键'));
+      const stmt = statementFor(db, `SELECT ${key} AS k FROM ${tbl} ORDER BY ${key}`);
+      const sorted = [...offsets].sort((a, b) => a - b);
+      const out: TransferCell[] = [];
+      let nextIdx = 0;
+      let rowNum = 0;
+      if (typeof stmt.iterate === 'function') {
+        for (const r of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+          if (isCancelled?.()) break;
+          while (nextIdx < sorted.length && rowNum === sorted[nextIdx]) {
+            if (r.k != null) out.push(r.k as TransferCell);
+            nextIdx += 1;
+          }
+          if (nextIdx >= sorted.length) break;
+          rowNum += 1;
+        }
+        return out;
+      }
+      // 无 iterate 的旧驱动降级
+      for (const offset of sorted) {
+        if (isCancelled?.()) break;
+        const rows = statementFor(
+          db,
+          `SELECT ${key} AS k FROM ${tbl} ORDER BY ${key} LIMIT 1 OFFSET ?`,
+        ).all(offset) as Record<string, unknown>[];
+        if (rows[0]?.k == null) break;
+        out.push(rows[0].k as TransferCell);
+      }
+      return out;
+    },
+
+    readAllBatches: async function* (table, batchSize, isCancelled) {
+      const t = await describe(table);
+      const tbl = quoteIdent(t.name);
+      const cols = t.columns.map((c) => quoteIdent(c.name)).join(', ');
+      const stmt = statementFor(db, `SELECT ${cols} FROM ${tbl}`);
+      db.exec('BEGIN');
+      try {
+        if (typeof stmt.iterate === 'function') {
+          let batch: TransferRow[] = [];
+          for (const r of stmt.iterate() as IterableIterator<Record<string, unknown>>) {
+            if (isCancelled?.()) return;
+            batch.push(t.columns.map((c) => (r[c.name] ?? null) as TransferCell));
+            if (batch.length >= batchSize) {
+              yield batch;
+              batch = [];
+            }
+          }
+          if (batch.length > 0 && !isCancelled?.()) {
+            yield batch;
+          }
+        } else {
+          const all = stmt.all() as Record<string, unknown>[];
+          for (let i = 0; i < all.length; i += batchSize) {
+            if (isCancelled?.()) return;
+            yield all.slice(i, i + batchSize).map((r) => t.columns.map((c) => (r[c.name] ?? null) as TransferCell));
+          }
+        }
+      } finally {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore
+        }
+      }
     },
 
     close: async () => {
@@ -287,6 +389,26 @@ export function createSqliteTransferWriter(
       } finally {
         db.exec(`PRAGMA foreign_keys = ${before === 0 ? 'OFF' : 'ON'}`);
       }
+    },
+    setForeignKeysEnabled: async (enabled) => {
+      db.exec(`PRAGMA foreign_keys = ${enabled ? 'ON' : 'OFF'}`);
+    },
+    checkForeignKeys: async (tables) => {
+      const violations: string[] = [];
+      const list = tables && tables.length > 0 ? tables : [undefined];
+      for (const tbl of list) {
+        const sql =
+          tbl !== undefined
+            ? `PRAGMA foreign_key_check(${quoteIdent(assertIdent(tbl, '表名'))})`
+            : 'PRAGMA foreign_key_check';
+        const rows = db.prepare(sql).all() as Record<string, unknown>[];
+        for (const r of rows) {
+          violations.push(
+            `表 ${String(r.table ?? tbl ?? '?')} 行 ${String(r.rowid ?? '?')} 违反指向 ${String(r.parent ?? '?')} 的外键约束 (fkid=${String(r.fkid ?? '?')})`,
+          );
+        }
+      }
+      return violations;
     },
     // truncate 模式前置清空：SQLite 官方无 TRUNCATE 语句，DELETE FROM 即全表清空
     beforeLoad: async (name) => {
@@ -390,7 +512,9 @@ export function createSqliteTransferWriter(
         throw new Error(`replace 模式需要主键：表 ${table.name} 无主键`);
       }
       const sql = `${prefix}${quoteIdent(table.name)} (${cols.map((c) => quoteIdent(c.name)).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
-      const stmt = db.prepare(sql);
+      // 必须走 statementFor 开启 BigInt：node:sqlite 的 stmt.run() 返回 lastInsertRowid，
+      // 写入 > 2^53 的 INTEGER PRIMARY KEY 时不开启 setReadBigInts 会抛数值溢出异常（D2）
+      const stmt = statementFor(db, sql);
       let written = 0;
       db.exec('BEGIN IMMEDIATE');
       try {

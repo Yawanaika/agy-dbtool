@@ -412,6 +412,7 @@ export const AppRoot: React.FC = () => {
             )}
             {activeTab === 'transfer' && (
               <TransferPanel
+                key={state.projectPath}
                 locale={locale}
                 projectPath={state.projectPath}
                 connections={state.connections}

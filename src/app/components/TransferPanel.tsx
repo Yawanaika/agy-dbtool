@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRightLeft, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { bridge } from '../bridge';
 import { t } from '../i18n';
+import { createProjectConfigSaver } from './transfer-config-saver';
 import type {
   ConnectionMeta,
   GrantItem,
@@ -67,17 +68,23 @@ export const TransferPanel: React.FC<Props> = ({
   const mountedRef = useRef(true);
   const projectPathRef = useRef(projectPath);
   projectPathRef.current = projectPath;
+  const cfgRef = useRef<TransferConfig>(DEFAULT_CFG);
   const statusSeqRef = useRef(0);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saverRef = useRef(
+    createProjectConfigSaver<TransferConfig>((targetProjectPath, payload) => {
+      void bridge.callTool('app_transfer', {
+        op: 'config_set',
+        projectPath: targetProjectPath,
+        payload: payload as unknown as Record<string, unknown>,
+      });
+    }),
+  );
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
+      saverRef.current.flush();
     };
   }, []);
 
@@ -85,37 +92,25 @@ export const TransferPanel: React.FC<Props> = ({
     let cancelled = false;
     void (async () => {
       const res = await bridge.callTool<TransferConfig>('app_transfer', { op: 'config_get', projectPath });
-      if (!cancelled && res.ok && res.data) setCfg(res.data);
+      if (!cancelled && res.ok && res.data) {
+        cfgRef.current = res.data;
+        setCfg(res.data);
+      }
     })();
     return () => {
       cancelled = true;
+      // 切换项目前把原项目尚未触发的防抖保存冲刷回原项目键，防止串写到新项目（D7）
+      saverRef.current.flush();
     };
   }, [projectPath]);
 
   const updateCfg = (patch: Partial<TransferConfig>, debounceMs = 0) => {
-    setCfg((prev) => {
-      const next = { ...prev, ...patch };
-      if (saveTimerRef.current !== null) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      const persist = () => {
-        void bridge.callTool('app_transfer', {
-          op: 'config_set',
-          projectPath: projectPathRef.current,
-          payload: next as unknown as Record<string, unknown>,
-        });
-      };
-      if (debounceMs > 0) {
-        saveTimerRef.current = setTimeout(() => {
-          saveTimerRef.current = null;
-          if (mountedRef.current) persist();
-        }, debounceMs);
-      } else {
-        persist();
-      }
-      return next;
-    });
+    const targetProject = projectPath;
+    const next: TransferConfig = { ...cfgRef.current, ...patch };
+    cfgRef.current = next;
+    setCfg(next);
+    // 副作用完全移出 React state updater，且绑定创建时的项目键（D7）
+    saverRef.current.schedule(targetProject, next, debounceMs);
   };
 
   useEffect(() => {

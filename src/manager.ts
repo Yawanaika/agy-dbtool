@@ -24,6 +24,7 @@ import { randomBytes } from 'node:crypto';
 import { redactText } from 'agy-plugin-kit/redact';
 import { getAdapter, type ServiceAdapterFactory } from './adapters/index.js';
 import { friendlyConnectError } from './adapters/connect-feedback.js';
+import { assertDistinctTransferTarget } from './adapters/transfer/same-target.js';
 import { normalizeFilterLogic, parseBrowseFilters, parseFilterLogics } from './adapters/sql-shared/filters.js';
 import {
   ChallengeStore,
@@ -189,6 +190,7 @@ export class DbToolService {
       targetConnId: string;
       projectKey: string;
       statement: string;
+      expiresAt?: number;
     }
   >();
   private readonly transferCleanupTimers = new Set<NodeJS.Timeout>();
@@ -438,26 +440,26 @@ export class DbToolService {
   /* -- 浏览（ro 即可） -- */
 
   async databases(projectPath: string | undefined, connId: string): Promise<string[]> {
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     try {
       const result = await adapter.listDatabases();
       this.audit(key, connId, 'databases', 'listDatabases', 'none', false, true);
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'databases', 'listDatabases', 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
   }
 
   async tables(projectPath: string | undefined, connId: string, database?: string): Promise<TableInfo[]> {
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     try {
       const result = await adapter.listTables(database);
       this.audit(key, connId, 'tables', database ?? 'default', 'none', false, true);
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'tables', database ?? 'default', 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
@@ -472,7 +474,7 @@ export class DbToolService {
   ): Promise<TableSearchHit[]> {
     const kw = assertNonEmpty(keyword, 'keyword').trim();
     const cap = Math.max(1, Math.min(200, Math.floor(Number(limit) || 100)));
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     const auditStmt = `search "${kw.length > 100 ? kw.slice(0, 100) + '…' : kw}"${database ? ` @ ${database}` : ''}`;
     try {
       let hits: TableSearchHit[];
@@ -504,21 +506,21 @@ export class DbToolService {
       this.audit(key, connId, 'search_tables', auditStmt, 'none', false, true, undefined, hits.length);
       return hits.slice(0, cap);
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'search_tables', auditStmt, 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
   }
 
   async schemas(projectPath: string | undefined, connId: string, database?: string): Promise<string[]> {
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     if (!adapter.listSchemas) return [];
     try {
       const result = await adapter.listSchemas(database);
       this.audit(key, connId, 'schemas', database ?? 'default', 'none', false, true);
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'schemas', database ?? 'default', 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
@@ -526,13 +528,13 @@ export class DbToolService {
 
   async schema(projectPath: string | undefined, connId: string, table: string, database?: string): Promise<ColumnInfo[]> {
     const t = assertNonEmpty(table, 'table');
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     try {
       const result = await adapter.describeTable(t, database);
       this.audit(key, connId, 'schema', t, 'none', false, true);
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'schema', t, 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
@@ -550,7 +552,7 @@ export class DbToolService {
     const t = assertNonEmpty(table, 'table');
     const capped = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
     const off = Math.max(0, Math.floor(Number(offset) || 0));
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     try {
       const result = await adapter.previewRows(t, capped, database, off);
       let counted = false;
@@ -575,7 +577,7 @@ export class DbToolService {
       );
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'preview', `PREVIEW ${t} LIMIT ${capped} OFFSET ${off}`, 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
@@ -594,7 +596,7 @@ export class DbToolService {
     const kw = assertNonEmpty(keyword, 'keyword').trim();
     const capped = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
     const off = Math.max(0, Math.floor(Number(offset) || 0));
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     if (!adapter.searchRows) {
       throw new DbToolError('INVALID_ARGUMENT', `该连接类型（${adapter.kind}）不支持数据浏览内容搜索`);
     }
@@ -623,7 +625,7 @@ export class DbToolService {
       );
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(key, connId, 'preview', `PREVIEW ${t} SEARCH "${auditKw}" LIMIT ${capped} OFFSET ${off}`, 'none', false, false, this.errText(e));
       throw this.toDriverError(e);
     }
@@ -654,7 +656,7 @@ export class DbToolService {
     const logic = normalizeFilterLogic(logicRaw);
     const capped = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
     const off = Math.max(0, Math.floor(Number(offset) || 0));
-    const { key, mode, adapter } = await this.authorize(projectPath, connId, false);
+    const { key, mode, adapter, adapterPromise } = await this.authorize(projectPath, connId, false);
     if (!adapter.filterRows) {
       throw new DbToolError('INVALID_ARGUMENT', `该连接类型（${adapter.kind}）不支持数据浏览字段筛选`);
     }
@@ -685,7 +687,7 @@ export class DbToolService {
       );
       return result;
     } catch (e) {
-      this.maybeEvictAdapter(connId, mode, e);
+      this.maybeEvictAdapter(connId, mode, e, adapterPromise, adapter);
       this.audit(
         key,
         connId,
@@ -1152,6 +1154,18 @@ export class DbToolService {
     const srcSchema = optLoc(input.sourceSchema);
     const dstDb = optLoc(input.targetDatabase);
     const dstSchema = optLoc(input.targetSchema);
+
+    // D1：确认前即拦截同源/同文件自毁传输（覆盖不同连接 ID 指向同一 SQLite 文件及硬/软链接）
+    try {
+      assertDistinctTransferTarget(source, target, {
+        sourceDatabase: srcDb,
+        sourceSchema: srcSchema,
+        targetDatabase: dstDb,
+        targetSchema: dstSchema,
+      });
+    } catch (e) {
+      throw new DbToolError('INVALID_ARGUMENT', e instanceof Error ? e.message : String(e));
+    }
     const locSeg = (db: string | undefined, schema: string | undefined): string => {
       if (db && schema) return `${db}.${schema}`;
       if (db) return db;
@@ -1229,13 +1243,21 @@ export class DbToolService {
         );
       },
     });
-    this.transferTasks.set(task.id, {
+    const taskEntry: {
+      task: TransferTask;
+      sourceConnId: string;
+      targetConnId: string;
+      projectKey: string;
+      statement: string;
+      expiresAt?: number;
+    } = {
       task,
       sourceConnId: input.sourceConnId,
       targetConnId: input.targetConnId,
       projectKey: dstKey,
       statement,
-    });
+    };
+    this.transferTasks.set(task.id, taskEntry);
     this.audit(dstKey, input.targetConnId, 'transfer', statement, 'danger', true, true);
     void task.finished.then((s: TransferSnapshot) => {
       const failed = s.failures.length > 0;
@@ -1249,9 +1271,12 @@ export class DbToolService {
         !failed,
         failed ? `${s.failures.length} 个分片/表失败` : undefined,
       );
+      taskEntry.expiresAt = Date.now() + TRANSFER_SNAPSHOT_TTL_MS;
       const cleanupTimer = setTimeout(() => {
         this.transferCleanupTimers.delete(cleanupTimer);
-        this.transferTasks.delete(task.id);
+        if (this.transferTasks.get(task.id) === taskEntry) {
+          this.transferTasks.delete(task.id);
+        }
       }, TRANSFER_SNAPSHOT_TTL_MS);
       cleanupTimer.unref?.();
       this.transferCleanupTimers.add(cleanupTimer);
@@ -1262,6 +1287,10 @@ export class DbToolService {
   async transferProgress(projectPath: string | undefined, taskId: string): Promise<TransferSnapshot> {
     const entry = this.transferTasks.get(taskId);
     if (!entry) throw new DbToolError('NOT_FOUND', `传输任务不存在或已结束: ${taskId}`);
+    if (entry.expiresAt !== undefined && Date.now() >= entry.expiresAt) {
+      this.transferTasks.delete(taskId);
+      throw new DbToolError('NOT_FOUND', `传输任务不存在或已结束: ${taskId}`);
+    }
     const { key } = await this.authorize(projectPath, entry.targetConnId, false);
     if (key !== entry.projectKey && entry.projectKey !== GLOBAL_PROJECT_KEY) {
       throw new DbToolError('UNAUTHORIZED_PROJECT', `传输任务不属于该项目: ${taskId}`);
@@ -1330,8 +1359,12 @@ export class DbToolService {
   }
 
   private sweepTransferTasks(): void {
+    const now = Date.now();
     for (const [id, entry] of this.transferTasks) {
-      if (entry.task.snapshot().status !== 'running') this.transferTasks.delete(id);
+      // D6：仅清理已到期的完成快照，保留 TTL 窗口内刚结束任务的进度可查性
+      if (entry.expiresAt !== undefined && now >= entry.expiresAt) {
+        this.transferTasks.delete(id);
+      }
     }
   }
 
@@ -1356,7 +1389,7 @@ export class DbToolService {
     projectPath: string | undefined,
     connId: string,
     needWrite: boolean,
-  ): Promise<{ key: string; mode: AccessMode; adapter: DatabaseAdapter }> {
+  ): Promise<{ key: string; mode: AccessMode; adapter: DatabaseAdapter; adapterPromise: Promise<DatabaseAdapter> }> {
     if (this.disposed) throw new DbToolError('INVALID_ARGUMENT', '服务已关闭');
     const key = this.resolveGrantKey(projectPath);
     const mode = this.store.grants.check(key, connId);
@@ -1369,8 +1402,9 @@ export class DbToolService {
     if (needWrite && mode === 'ro') {
       throw new DbToolError('READ_ONLY', '该连接对本项目为只读授权（ro），拒绝写操作');
     }
-    const adapter = await this.adapterFor(connId, mode);
-    return { key, mode, adapter };
+    const adapterPromise = this.adapterFor(connId, mode);
+    const adapter = await adapterPromise;
+    return { key, mode, adapter, adapterPromise };
   }
 
   private async dropAdapters(connId: string): Promise<void> {
@@ -1483,20 +1517,30 @@ export class DbToolService {
     const cacheKey = `${connId}@mode=${mode}`;
     let p = this.adapterCache.get(cacheKey);
     if (!p) {
-      p = (async () => {
+      const created: Promise<DatabaseAdapter> = (async () => {
         const rc = this.requireConn(connId);
         const factory = await this.resolver(rc.meta.kind);
         return factory(rc, { mode });
       })().catch((e) => {
-        this.adapterCache.delete(cacheKey);
+        // D5：仅当缓存仍指向本次失败的 Promise 时才删除，绝不误删并发重建的新代次
+        if (this.adapterCache.get(cacheKey) === created) {
+          this.adapterCache.delete(cacheKey);
+        }
         throw e instanceof DbToolError ? e : this.toDriverError(e);
       });
-      this.adapterCache.set(cacheKey, p);
+      this.adapterCache.set(cacheKey, created);
+      p = created;
     }
     return p;
   }
 
-  private maybeEvictAdapter(connId: string, mode: AccessMode, err: unknown): void {
+  private maybeEvictAdapter(
+    connId: string,
+    mode: AccessMode,
+    err: unknown,
+    expectedPromise?: Promise<DatabaseAdapter>,
+    expectedAdapter?: DatabaseAdapter,
+  ): void {
     const msg = this.errText(err);
     if (
       !/ECONNRESET|ECONNREFUSED|ECONNABORTED|EADDRNOTAVAIL|EHOSTUNREACH|ENETUNREACH|ENETDOWN|ENETRESET|EPIPE|ETIMEDOUT|ENOTFOUND|PROTOCOL_CONNECTION_LOST|Connection lost|Connection terminated|closed state|ClientClosedError|The client is closed|Socket closed|Pool is closed|database is not open|MongoTopologyClosedError|MongoClientClosedError|连接已关闭|重连次数超限|Called end on pool/i.test(
@@ -1508,8 +1552,15 @@ export class DbToolService {
     const cacheKey = `${connId}@mode=${mode}`;
     const p = this.adapterCache.get(cacheKey);
     if (!p) return;
+    // D5：延迟报错的旧请求绝不驱逐或关闭已替换上去的新连接代次
+    if (expectedPromise !== undefined && p !== expectedPromise) return;
     this.adapterCache.delete(cacheKey);
-    void p.then((a) => a.close().catch(() => {})).catch(() => {});
+    void p
+      .then((a) => {
+        if (expectedAdapter !== undefined && a !== expectedAdapter) return;
+        return a.close().catch(() => {});
+      })
+      .catch(() => {});
   }
 
   private extraSecretsFor(connId: string): string[] {
@@ -1624,7 +1675,7 @@ export class DbToolService {
       );
       return result;
     } catch (e) {
-      if (!args.adapterOverride) this.maybeEvictAdapter(connId, mode, e);
+      if (!args.adapterOverride) this.maybeEvictAdapter(connId, mode, e, auth.adapterPromise, auth.adapter);
       this.audit(
         key,
         connId,
